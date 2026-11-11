@@ -388,6 +388,9 @@ def gdn_replayssm_spec_circular_kernel(
 
     # ------------------------------------------------------------------
     # strictly-lower A and T = (I + A)^{-1}.
+    # Select causal terms before arithmetic: multiplying a rejected draft's
+    # NaN/Inf by zero would still contaminate earlier accepted positions.
+    # Use tl.fma below to preserve the finite-input multiply-add rounding.
     # ------------------------------------------------------------------
     lower = (o_s[:, None] > o_s[None, :]) & mask_s[:, None] & mask_s[None, :]
     diff_ij = G_s[:, None] - G_s[None, :]
@@ -397,7 +400,9 @@ def gdn_replayssm_spec_circular_kernel(
     for ii in range(2, BS):
         row = tl.sum(tl.where((o_s == ii)[:, None], -A_mat, 0.0), axis=0)
         row = tl.where(o_s < ii, row, 0.0)
-        row = row + tl.sum(row[:, None] * b_Ai, axis=0)
+        row = row + tl.sum(
+            row[:, None] * tl.where((o_s < ii)[:, None], b_Ai, 0.0), axis=0
+        )
         b_Ai = tl.where((o_s == ii)[:, None], row, b_Ai)
     T_mat = b_Ai + (o_s[:, None] == o_s[None, :]).to(tl.float32)
 
@@ -413,7 +418,9 @@ def gdn_replayssm_spec_circular_kernel(
     for j in tl.static_range(BS):
         Rj = tl.sum(tl.where((o_s == j)[None, :], R_mat, 0.0), axis=1)
         Tj = tl.sum(tl.where((o_s == j)[None, :], T_mat, 0.0), axis=1)
-        D_spec += Rj[:, None] * Tj[None, :]
+        D_spec = tl.where(
+            (o_s >= j)[None, :], tl.fma(Rj[:, None], Tj[None, :], D_spec), D_spec
+        )
 
     # ------------------------------------------------------------------
     # outputs.
@@ -425,7 +432,7 @@ def gdn_replayssm_spec_circular_kernel(
     for j in tl.static_range(BS):
         Dj = tl.sum(tl.where((o_s == j)[None, :], D_spec, 0.0), axis=1)
         Fj = tl.sum(tl.where((o_s == j)[:, None], F_mat, 0.0), axis=0)
-        DF += Dj[:, None] * Fj[None, :]
+        DF = tl.where((o_s >= j)[None, :], tl.fma(Dj[:, None], Fj[None, :], DF), DF)
     O_tile = expG_s[None, :] * hw_q + DF
 
     tl.store(p_o, tl.trans(O_tile).to(p_o.dtype.element_ty), mask=out_mask)
@@ -811,6 +818,9 @@ def gdn_replayssm_compact_commit_kernel(
     k_residual_cache += i_layer * stride_k_residual_layer
     base = tl.load(cache_base + replay_idx).to(tl.int32)
     o_t = tl.arange(0, MAX_CACHE_LEN)
+    # Read only the committed history. Rejected drafts past it are never
+    # loaded: a zero decay cannot cancel a non-finite record.
+    history_mask = o_t < n_history
     phys = (base + o_t) & (MAX_CACHE_LEN - 1)
     o_k = tl.arange(0, K)
     o_v = i_v * BV + tl.arange(0, BV)
@@ -828,21 +838,25 @@ def gdn_replayssm_compact_commit_kernel(
         k_cache
         + replay_idx * stride_k_slot
         + (i_h * MAX_CACHE_LEN + phys[:, None]) * K
-        + o_k[None, :]
+        + o_k[None, :],
+        mask=history_mask[:, None],
+        other=0.0,
     )
     if HAS_RESIDUAL:
         key_residual = tl.load(
             k_residual_cache
             + replay_idx * stride_k_residual_slot
             + (i_h * MAX_CACHE_LEN + phys[:, None]) * K
-            + o_k[None, :]
+            + o_k[None, :],
+            mask=history_mask[:, None],
+            other=0.0,
         )
     updates = tl.load(
         d_cache
         + replay_idx * stride_d_slot
         + (i_hv * MAX_CACHE_LEN + phys[:, None]) * V
         + o_v[None, :],
-        mask=mask_v[None, :],
+        mask=history_mask[:, None] & mask_v[None, :],
         other=0.0,
     ).to(tl.float32)
     if HAS_RESIDUAL:
@@ -851,11 +865,13 @@ def gdn_replayssm_compact_commit_kernel(
             + replay_idx * stride_d_residual_slot
             + (i_hv * MAX_CACHE_LEN + phys[:, None]) * V
             + o_v[None, :],
-            mask=mask_v[None, :],
+            mask=history_mask[:, None] & mask_v[None, :],
             other=0.0,
         ).to(tl.float32)
     gates = tl.load(
-        g_cache + replay_idx * stride_g_slot + i_hv * MAX_CACHE_LEN + phys
+        g_cache + replay_idx * stride_g_slot + i_hv * MAX_CACHE_LEN + phys,
+        mask=history_mask,
+        other=0.0,
     ).to(tl.float32)
 
     if fold_active:
@@ -955,8 +971,10 @@ def _advance_gdn_spec_cursors_kernel(
     is_flush_ptr,
     num_accepted_ptr,
     replay_indices_ptr,
+    state_indices_ptr,
     n_rows,
     stride_replay_indices: tl.constexpr,
+    stride_state_indices: tl.constexpr,
     stride_na: tl.constexpr,
     MAX_CACHE_LEN: tl.constexpr,
     MAX_SPEC_LEN: tl.constexpr,
@@ -967,12 +985,17 @@ def _advance_gdn_spec_cursors_kernel(
 ):
     offs = tl.arange(0, BLOCK)
     row_mask = offs < n_rows
-    blk = tl.load(
-        replay_indices_ptr + offs * stride_replay_indices,
+    state_idx = tl.load(
+        state_indices_ptr + offs * stride_state_indices,
         mask=row_mask,
         other=NULL_BLOCK_ID,
     ).to(tl.int64)
-    valid = row_mask & (blk > NULL_BLOCK_ID)
+    # A row without a state slot neither wrote the ring in the verify nor gets
+    # folded or finished by the commit, so its cursors must not move either.
+    valid = row_mask & (state_idx > NULL_BLOCK_ID)
+    blk = tl.load(
+        replay_indices_ptr + offs * stride_replay_indices, mask=valid, other=0
+    ).to(tl.int64)
 
     write_pos = tl.load(write_pos_ptr + blk, mask=valid, other=0).to(tl.int32)
     cache_base = tl.load(cache_base_ptr + blk, mask=valid, other=0).to(tl.int32)
@@ -1000,7 +1023,8 @@ def _advance_gdn_spec_cursors_kernel(
     # committed state. The strict '>' uses the buffer exactly (max write_pos at a
     # flush step = max_cache_len - max_spec_len, zero headroom); usable committed
     # history is max_cache_len - 2*max_spec_len + 1; raise the cache length
-    # for more. Config enforces max_cache_len >= 2 * max_spec_len.
+    # for more. The pool enforces max_cache_len >= max_spec_len; below
+    # 2 * max_spec_len every commit folds.
     if FOLD_EVERY_COMMIT:
         next_is_flush = (new_wp > 0).to(tl.int8)
     else:
@@ -1409,13 +1433,20 @@ def commit_gdn_replayssm_spec(
     is_flush: torch.Tensor,
     num_accepted: torch.Tensor,  # [n_rows] int  (already includes the bonus token)
     replay_indices: torch.Tensor,  # [n_rows] int active request row
+    state_batch_indices: torch.Tensor,  # [n_rows] int physical mamba slot
     max_cache_len: int,
-    max_spec_len: int,
+    max_spec_len: int | None,  # early-flush margin; unused under the fold
     fold_every_commit: bool = False,
     cache_buf_len: int | None = None,
     null_block_id: int = 0,
 ):
-    """Advance request-keyed cursors once per verify step (device-only)."""
+    """Advance request-keyed cursors once per verify step (device-only).
+
+    Rows whose state slot is ``<= null_block_id`` keep their cursors, like the
+    verify, commit and finish kernels skip them.
+    """
+    if max_spec_len is None and not fold_every_commit:
+        raise ValueError("the lazy fold needs max_spec_len for its early flush")
     if cache_buf_len is None:
         cache_buf_len = max_cache_len
     n_rows = replay_indices.shape[0]
@@ -1426,11 +1457,13 @@ def commit_gdn_replayssm_spec(
         is_flush,
         num_accepted,
         replay_indices,
+        state_batch_indices,
         n_rows,
         stride_replay_indices=replay_indices.stride(0),
+        stride_state_indices=state_batch_indices.stride(0),
         stride_na=num_accepted.stride(0),
         MAX_CACHE_LEN=max_cache_len,
-        MAX_SPEC_LEN=max_spec_len,
+        MAX_SPEC_LEN=0 if fold_every_commit else max_spec_len,
         CACHE_BUF_LEN=cache_buf_len,
         FOLD_EVERY_COMMIT=fold_every_commit,
         BLOCK=BLOCK,
