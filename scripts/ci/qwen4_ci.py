@@ -920,7 +920,7 @@ def summarize_ci():
                 "--paginate",
                 "--slurp",
                 f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/"
-                f"{os.environ['GITHUB_RUN_ID']}/jobs?filter=all&per_page=100",
+                f"{os.environ['GITHUB_RUN_ID']}/jobs?filter=all&per_page=50",
             ]
         )
     )
