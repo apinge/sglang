@@ -86,7 +86,8 @@ reduce-scatter / all-gather of plain sequence parallelism.
 | `SGLANG_QWEN4_SP_SDMA_RS_CHUNKS` | auto | row chunks per owner block; auto = 2 at TP2, 1 above |
 | `SGLANG_QWEN4_SP_SDMA_AG_MOE_CHUNKS` | auto | minimum HC row ranges; auto = 4 at TP2, 2 above |
 
-All of them act only with `SGLANG_QWEN4_SEQ_PARALLEL=1`.
+For Qwen4-Exp all of them act only with `SGLANG_QWEN4_SEQ_PARALLEL=1`; Qwen3.5 uses some of them on its
+own (next section).
 
 ### TP2 prefill: AG zero copy, two-row hc_combine (MI308X)
 
@@ -125,7 +126,9 @@ all-reduce. Single-request prefill latency on MI308X (ms):
 
 It shares the Qwen4 switches, independently of `SGLANG_QWEN4_SEQ_PARALLEL`: `SGLANG_QWEN4_SP_SDMA_RS=0` keeps
 the all-reduce; `SGLANG_QWEN4_SEQ_PARALLEL_MIN_TOKENS` and `SGLANG_QWEN4_SP_SDMA_RS_CHUNKS`, when set, replace the
-Qwen3.5 threshold (8192) and the 2 / 4 chunk rule. Other models, Qwen4-Exp included, and other TP sizes are unchanged.
+Qwen3.5 threshold (8192) and the 2 / 4 chunk rule. Speculative decoding, LoRA, non-bf16 activations and batches
+above the receive buffer (min(max prefill, chunked prefill) tokens; 512 MiB at 32768) keep the all-reduce. Other
+models, Qwen4-Exp included, and other TP sizes are unchanged.
 
 `bench_qwen35_sdma_all_reduce.py` checks the all-reduce (bit-identical ranks, delayed producer) and times
 a layer stand-in.

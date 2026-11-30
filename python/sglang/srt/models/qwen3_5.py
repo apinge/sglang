@@ -1913,6 +1913,7 @@ class Qwen3_5ForCausalLM(nn.Module):
             model=self,
             forward_batch=forward_batch,
             num_tokens=hidden_states.shape[0],
+            hidden_states_dtype=hidden_states.dtype,
             deepstack=input_deepstack_embeds,
         ):
             return self.sdma_all_reduce.forward_layers(

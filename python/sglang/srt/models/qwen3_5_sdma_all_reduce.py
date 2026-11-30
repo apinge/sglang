@@ -1,25 +1,14 @@
-"""Qwen3.5 MoE TP2 prefill: every layer all-reduce over SDMA, pipelined in row chunks.
+"""Qwen3.5 MoE TP2 prefill: layer all-reduces over SDMA, pipelined in row chunks.
 
-The Qwen4-Exp sequence-parallel SDMA overlap (layers/sdma_reduce_scatter.py,
-layers/sdma_mori.py) applied to Qwen3.5's plain residual stream. At TP2 an
-all-reduce is "push the whole partial to the peer, then add", which moves the same
-bytes per rank as reduce-scatter + all-gather, so the residual stays replicated and
-nothing outside the decoder stack changes:
+At TP2 an all-reduce is "push the partial to the peer, then add", so the residual
+stays replicated:
 
     out_proj / o_proj per row chunk -> push the chunk to the peer (SDMA)
-    per chunk as the peer's rows land: rank 0 rows + rank 1 rows (same bits on both)
-        -> residual add + RMSNorm -> MoE (partial, no all-reduce) -> push
-    next layer: per landed chunk -> residual add + input RMSNorm
+    per landed chunk: rank 0 rows + rank 1 rows -> add + RMSNorm -> MoE -> push
+    next layer: per landed chunk -> add + input RMSNorm
 
-The copies run on the SDMA engines while the next chunk's GEMM / MoE runs on the
-compute units, so most of the prefill all-reduce time leaves the critical path.
-Each chunk re-runs the MoE / quant / projection launches, a fixed host cost, so
-small batches would be host-bound: the chunk count follows the batch size and
-batches under the threshold keep the all-reduce. Shares the Qwen4 switches:
-SGLANG_QWEN4_SP_SDMA_RS (on by default), and, when set explicitly,
-SGLANG_QWEN4_SEQ_PARALLEL_MIN_TOKENS and SGLANG_QWEN4_SP_SDMA_RS_CHUNKS override
-the Qwen3.5 defaults below. Batches that are not eager TP2 EXTEND batches keep the
-all-reduce path unchanged.
+Copies run on the SDMA engines under the next chunk's compute. Batches that do not
+qualify (see maybe_create / eligible) keep the all-reduce.
 """
 
 from __future__ import annotations
@@ -34,9 +23,7 @@ from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
-# Measured on MI308X TP2, single-request prefill latency vs the all-reduce: under
-# 8192 tokens no chunking beats it (4k: 132 ms all-reduce, 199 ms at 2 chunks);
-# 2 chunks win from 8k (12k: -12%), 4 chunks from 16k (24k / 32k: -17% / -18%).
+# Measured on MI308X TP2: chunking only pays from 8k tokens (2 chunks), 4 chunks from 16k.
 _DEFAULT_MIN_TOKENS = 8192
 _FOUR_CHUNK_TOKENS = 16384
 _MOE_MODEL_TYPE = "qwen3_5_moe_text"
@@ -82,20 +69,26 @@ class Qwen35SdmaAllReduce:
 
     def __init__(self, *, hidden_size: int):
         self._hidden_size = hidden_size
-        # The Qwen4 switches carry Qwen3.8's defaults; Qwen3.5 only follows explicit settings.
+        # These switches default for Qwen3.8; Qwen3.5 follows them only when set.
         rs_chunks = envs.SGLANG_QWEN4_SP_SDMA_RS_CHUNKS
         min_tokens = envs.SGLANG_QWEN4_SEQ_PARALLEL_MIN_TOKENS
         self._fixed_chunks = rs_chunks.get() if rs_chunks.is_set() else None
+        if self._fixed_chunks is not None and self._fixed_chunks < 1:
+            raise ValueError(
+                f"SGLANG_QWEN4_SP_SDMA_RS_CHUNKS must be >= 1, got {self._fixed_chunks}"
+            )
         self._min_tokens = (
             min_tokens.get() if min_tokens.is_set() else _DEFAULT_MIN_TOKENS
         )
+        self._wrapped: List[nn.Module] = []
+        self._capacity = 0
         self._ag = None
         self._usable: Optional[bool] = None
         self._active: Optional[_Plan] = None
 
     @staticmethod
     def maybe_create(config) -> Optional[Qwen35SdmaAllReduce]:
-        from sglang.srt.runtime_context import get_parallel
+        from sglang.srt.runtime_context import get_lora, get_parallel, get_spec
         from sglang.srt.utils import is_hip
 
         par = get_parallel()
@@ -105,6 +98,9 @@ class Qwen35SdmaAllReduce:
             and config.model_type == _MOE_MODEL_TYPE
             and par.tp_size == 2
             and par.attn_tp_size == 2
+            # MTP drafts break on this path; LoRA wrappers bypass the chunked push.
+            and get_spec().speculative_algorithm is None
+            and not (get_lora().enable_lora or get_lora().lora_paths)
         ):
             return None
         return Qwen35SdmaAllReduce(hidden_size=config.hidden_size)
@@ -113,6 +109,7 @@ class Qwen35SdmaAllReduce:
         """Under an active plan, the row-parallel projection runs per row chunk and
         pushes each chunk's partial; the layer loop reads it from `plan.pending`."""
         plain_forward = proj.forward
+        self._wrapped.append(proj)
 
         def forward(x: torch.Tensor):
             plan = self._active
@@ -127,8 +124,11 @@ class Qwen35SdmaAllReduce:
 
         proj.forward = forward
 
-    def eligible(self, *, model, forward_batch, num_tokens: int, deepstack) -> bool:
+    def eligible(
+        self, *, model, forward_batch, num_tokens: int, hidden_states_dtype, deepstack
+    ) -> bool:
         from sglang.srt.layers.moe import get_moe_a2a_backend
+        from sglang.srt.layers.moe.utils import post_experts_output_is_complete
         from sglang.srt.model_executor.forward_batch_info import ForwardMode
         from sglang.srt.model_executor.runner import get_is_capture_mode
         from sglang.srt.runtime_context import get_schedule
@@ -139,15 +139,38 @@ class Qwen35SdmaAllReduce:
             or torch.compiler.is_compiling()
             or num_tokens < self._min_tokens
             or num_tokens > get_schedule().max_prefill_tokens
+            or hidden_states_dtype != torch.bfloat16
             or not get_moe_a2a_backend().is_none()
+            or post_experts_output_is_complete(is_tp_path=True)
             or not (model.pp_group.is_first_rank and model.pp_group.is_last_rank)
             or model.layers_to_capture
             or (deepstack is not None and deepstack.numel() > 0)
         ):
             return False
         if self._usable is None:
-            self._usable = self._init_sdma()
-        return self._usable
+            self._usable = self._projections_intact(model) and self._init_sdma()
+        return self._usable and num_tokens <= self._capacity
+
+    def _projections_intact(self, model) -> bool:
+        """The forward relies on every out_proj / o_proj still being a wrapped module."""
+        from .qwen3_5 import Qwen3_5AttentionDecoderLayer, Qwen3_5LinearDecoderLayer
+
+        wrapped = {id(m) for m in self._wrapped}
+        for layer in model.layers[model.start_layer : model.end_layer]:
+            if isinstance(layer, Qwen3_5LinearDecoderLayer):
+                proj = layer.linear_attn.out_proj
+            elif isinstance(layer, Qwen3_5AttentionDecoderLayer):
+                proj = layer.o_proj
+            else:
+                proj = None
+            if proj is None or id(proj) not in wrapped:
+                logger.warning(
+                    "Qwen3.5 SDMA all-reduce disabled: layer %d's projection was "
+                    "replaced after wrapping; keeping the all-reduce",
+                    layer.layer_id,
+                )
+                return False
+        return True
 
     def _init_sdma(self) -> bool:
         """Collective over the TP group: both ranks reach it on the same forward."""
@@ -158,11 +181,20 @@ class Qwen35SdmaAllReduce:
 
         cpu_group = get_attn_tp_group().cpu_group
         device = torch.device("cuda", torch.cuda.current_device())
-        if not (sdma_available() and sdma_group_usable(cpu_group, device)):
+        # sdma_available() is per rank; agree before the group collective.
+        local_ok = torch.tensor([int(sdma_available())], dtype=torch.int32)
+        torch.distributed.all_reduce(
+            local_ok, op=torch.distributed.ReduceOp.MIN, group=cpu_group
+        )
+        if not (local_ok.item() and sdma_group_usable(cpu_group, device)):
             return False
-        # Row r of rank k's partial lands at row k * T + r of every rank's buffer.
+        sched = get_schedule()
+        self._capacity = sched.max_prefill_tokens
+        if sched.chunked_prefill_size and sched.chunked_prefill_size > 0:
+            self._capacity = min(self._capacity, sched.chunked_prefill_size)
+        # Rank k's partial row r lands at row k * T + r.
         self._ag = SdmaAllGather(
-            capacity_tokens=2 * get_schedule().max_prefill_tokens,
+            capacity_tokens=2 * self._capacity,
             hidden_size=self._hidden_size,
             dtype=torch.bfloat16,
             device=device,
@@ -170,9 +202,11 @@ class Qwen35SdmaAllReduce:
         )
         logger.info(
             "Qwen3.5 TP2 prefill: all-reduces over SDMA in %s row chunks "
-            "(batches of at least %d tokens)",
+            "(batches of %d to %d tokens, %.0f MiB of receive buffers)",
             self._fixed_chunks or f"2 / 4 (4 from {_FOUR_CHUNK_TOKENS} tokens)",
             self._min_tokens,
+            self._capacity,
+            self._ag._buf.numel() * self._ag._buf.element_size() / 2**20,
         )
         return True
 
@@ -220,6 +254,10 @@ class Qwen35SdmaAllReduce:
                 x = torch.empty_like(residual)
                 for r0, r1, summed in mlp_ar.chunks():
                     _add_norm_rows(next_norm, summed, residual, x, rows=slice(r0, r1))
+        except BaseException:
+            # Peer counters may be out of step now.
+            self._usable = False
+            raise
         finally:
             self._active = None
         return x
@@ -243,7 +281,7 @@ class Qwen35SdmaAllReduce:
 
         normed = torch.empty_like(residual)
         writer = self._begin(plan)
-        # The MoE returns its partial sum; the next chunks' pushes do the all-reduce.
+        # The MoE returns its partial sum; the pushes do the all-reduce.
         with get_forward().scoped(mlp_reduce_scatter=True):
             for r0, r1, summed in attn_ar.chunks():
                 rows = slice(r0, r1)
