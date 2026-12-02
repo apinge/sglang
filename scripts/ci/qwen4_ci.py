@@ -322,6 +322,40 @@ def check_rocjpeg_log(path):
         )
 
 
+# Server-log lines proving that a case ran its optimized kernels instead of a silent
+# fallback: (needs the performance phase, pattern, what is missing).
+REQUIRED_LOG_LINES = {
+    "Qwen3.5-35B-TP2-Base": [
+        (
+            False,
+            r"GDN kernel dispatcher: decode=FlyDSLGDNKernel",
+            "FlyDSL GDN decode was not selected",
+        ),
+        # Concurrency-8 waves of 8,000-token prompts form prefill batches above the
+        # 8,192-token SDMA threshold; smoke runs send single prompts below it.
+        (
+            True,
+            r"Qwen3\.5 TP2 prefill: all-reduces over SDMA",
+            "the SDMA all-reduce overlap did not run (mori unavailable?)",
+        ),
+    ],
+}
+
+
+def check_required_log_lines(path, name, performance_ran):
+    required = [
+        (pattern, what)
+        for needs_performance, pattern, what in REQUIRED_LOG_LINES.get(name, [])
+        if performance_ran or not needs_performance
+    ]
+    if not required:
+        return
+    text = Path(path).read_text(errors="replace")
+    missing = [what for pattern, what in required if not re.search(pattern, text)]
+    if missing:
+        raise ValueError("; ".join(missing) + " (see server.log)")
+
+
 def validate_performance(path, prompts, output_tokens, speculative=False):
     lines = [line for line in Path(path).read_text().splitlines() if line.strip()]
     if len(lines) != 1:
@@ -805,6 +839,15 @@ def run_case(case, args, directory, row):
             except Exception as exc:
                 row["errors"].append(f"{phase}: {exc}")
     # managed_process has stopped the server and drained its log relay here.
+    if not pressure:
+        try:
+            check_required_log_lines(
+                directory / "server.log",
+                name,
+                performance_ran="performance" in row and not args.smoke,
+            )
+        except (OSError, ValueError) as exc:
+            row["errors"].append(f"server log: {exc}")
     # A successful image response alone could have used the PIL fallback.
     if row.get("multimodal", {}).get("status") == "passed":
         try:

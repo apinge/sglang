@@ -21,6 +21,16 @@ export USE_AITER_COMM=1
 
 export TVM_FFI_DISABLE_TORCH_C_DLPACK=1 # pip uninstall torch-c-dlpack-ext
 
+# mori for the SDMA all-reduce overlap of large prefills (SGLANG_QWEN4_SP_SDMA_RS=0 turns it off);
+# without mori the all-reduce runs, with a warning.
+export MORI_ENABLE_SDMA="${MORI_ENABLE_SDMA:-1}"
+export MORI_SOCKET_IFNAME="${MORI_SOCKET_IFNAME:-lo}"
+# mori must use the same libdrm copy as the HIP runtime (ROCm's rocm_sysdeps one).
+ROCM_SYSDEPS_LIB="${ROCM_PATH:-/opt/rocm}/lib/rocm_sysdeps/lib"
+if [[ -f "${ROCM_SYSDEPS_LIB}/librocm_sysdeps_drm_amdgpu.so.1" && "${LD_PRELOAD:-}" != *rocm_sysdeps_drm_amdgpu* ]]; then
+  export LD_PRELOAD="${ROCM_SYSDEPS_LIB}/librocm_sysdeps_drm.so.2:${ROCM_SYSDEPS_LIB}/librocm_sysdeps_drm_amdgpu.so.1${LD_PRELOAD:+:${LD_PRELOAD}}"
+fi
+
 
 model="${MODEL_PATH:-/models/Qwen3.5-35B-A3B-PTPC-FP8/}"
 
@@ -40,6 +50,7 @@ model="${MODEL_PATH:-/models/Qwen3.5-35B-A3B-PTPC-FP8/}"
   --max-running-requests 128 \
   --cuda-graph-max-bs-decode 128 \
   --linear-attn-prefill-backend aiter \
+  --linear-attn-decode-backend aiter \
   --attention-backend aiter \
   --mm-attention-backend aiter_attn \
   --enable-strict-thinking \
@@ -48,5 +59,4 @@ model="${MODEL_PATH:-/models/Qwen3.5-35B-A3B-PTPC-FP8/}"
   --watchdog-timeout 1200 \
   2>&1 | tee "${LOG_FILE:-${ROOT}/logs/server/qwen3.5-35B-fp8_tp2_disable_prefix_cache.log}"
   # --linear-attn-backend aiter \
-  # --linear-attn-decode-backend aiter \
 
