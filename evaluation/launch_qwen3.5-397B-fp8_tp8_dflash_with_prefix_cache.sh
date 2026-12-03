@@ -1,5 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# In Docker image that ships both pure SGLang and the ATOM sglang plugin,
+# By default, during the sglang server launch, ATOM sglang plugin will be loaded automatically.
+# We can force pure SGLang by setting following environment variables at beginning of launch script:
+# - SGLANG_PLUGINS=none: allowlist matches no plugin, so none are loaded
+# - unsetting external model/mm processor package overrides from ATOM sglang plugin
+export SGLANG_PLUGINS=none
+unset SGLANG_EXTERNAL_MODEL_PACKAGE
+unset SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE
+
 export SGLANG_DISABLE_CUDNN_CHECK=1
 export SGLANG_VLM_CACHE_SIZE_MB=8192 #阿里用0
 
