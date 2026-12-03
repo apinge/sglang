@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # Launch Qwen3.8-Flash-Next-FP8 with pure TP1 on MI308X (gfx942).
 set -euo pipefail
+# In Docker image that ships both pure SGLang and the ATOM sglang plugin,
+# By default, during the sglang server launch, ATOM sglang plugin will be loaded automatically.
+# We can force pure SGLang by setting following environment variables at beginning of launch script:
+# - SGLANG_PLUGINS=none: allowlist matches no plugin, so none are loaded
+# - unsetting external model/mm processor package overrides from ATOM sglang plugin
+export SGLANG_PLUGINS=none
+unset SGLANG_EXTERNAL_MODEL_PACKAGE
+unset SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PLE_OFFLOAD_EMBEDDING="${PLE_OFFLOAD_EMBEDDING:-1}"
