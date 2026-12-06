@@ -11,6 +11,14 @@
 #   HIP_VISIBLE_DEVICES=0,1,2,3 TP_SIZE=4 PORT=7090 MODE=seed bash evaluation/launch_qwen38_flash_next_fp8_mi308x_rfork.sh
 #   HIP_VISIBLE_DEVICES=4,5,6,7 TP_SIZE=4 PORT=7091 MODE=rfork SEED_PORT=7090 bash evaluation/launch_qwen38_flash_next_fp8_mi308x_rfork.sh
 set -euo pipefail
+# In Docker image that ships both pure SGLang and the ATOM sglang plugin,
+# By default, during the sglang server launch, ATOM sglang plugin will be loaded automatically.
+# We can force pure SGLang by setting following environment variables at beginning of launch script:
+# - SGLANG_PLUGINS=none: allowlist matches no plugin, so none are loaded
+# - unsetting external model/mm processor package overrides from ATOM sglang plugin
+export SGLANG_PLUGINS=none
+unset SGLANG_EXTERNAL_MODEL_PACKAGE
+unset SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 MODE="${MODE:-seed}"

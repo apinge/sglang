@@ -2,6 +2,14 @@
 # Customer server_args from /opt/sglang/customer_server.md.
 # ROPE_TYPE=default keeps checkpoint RoPE; ROPE_TYPE=yarn enables HF YaRN.
 set -euo pipefail
+# In Docker image that ships both pure SGLang and the ATOM sglang plugin,
+# By default, during the sglang server launch, ATOM sglang plugin will be loaded automatically.
+# We can force pure SGLang by setting following environment variables at beginning of launch script:
+# - SGLANG_PLUGINS=none: allowlist matches no plugin, so none are loaded
+# - unsetting external model/mm processor package overrides from ATOM sglang plugin
+export SGLANG_PLUGINS=none
+unset SGLANG_EXTERNAL_MODEL_PACKAGE
+unset SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 MODEL_PATH="${MODEL_PATH:-/models/Qwen3.8-Flash-Next-PTPC-FP8-PLE-BF16}"
@@ -101,6 +109,7 @@ PY
 command=(
   python3 -m sglang.launch_server
   --model-path "$MODEL_PATH"
+  --tokenizer-backend fastokens
   --served-model-name "$SERVED_MODEL_NAME"
   --host "$HOST"
   --port "$PORT"

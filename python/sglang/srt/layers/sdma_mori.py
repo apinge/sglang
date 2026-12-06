@@ -54,11 +54,11 @@ def mori_unavailable_reason() -> Optional[str]:
 @functools.lru_cache(maxsize=None)
 def sdma_available() -> bool:
     """Whether the SDMA overlap can run in this process; warns once when it cannot,
-    in which case callers keep the aiter reduce-scatter / all-gather."""
+    in which case callers keep their RCCL / aiter collectives."""
     reason = mori_unavailable_reason()
     if reason is not None:
         logger.warning(
-            "SP SDMA overlap disabled (%s); using the aiter reduce-scatter / all-gather",
+            "SP SDMA overlap disabled (%s); keeping the RCCL / aiter collectives",
             reason,
         )
         return False
@@ -317,7 +317,7 @@ def sdma_group_usable(cpu_group: dist.ProcessGroup, device: torch.device) -> boo
         reason = _group_unusable_reason(cpu_group, device)
         if reason is not None:
             logger.warning(
-                "SP SDMA overlap disabled (%s); using the aiter reduce-scatter / all-gather",
+                "SP SDMA overlap disabled (%s); keeping the RCCL / aiter collectives",
                 reason,
             )
         _GROUP_USABLE = reason is None
