@@ -6,8 +6,8 @@ set -euo pipefail
 
 
 export MODEL_PATH=/models/Qwen3.8-Flash-Next-PTPC-FP8-PLE-BF16
-export CUDA_VISIBLE_DEVICES=4,5,6,7
-export HIP_VISIBLE_DEVICES=4,5,6,7
+export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-${CUDA_VISIBLE_DEVICES:-0,1}}"
+export CUDA_VISIBLE_DEVICES="$HIP_VISIBLE_DEVICES"
 export GPU_ARCHS=gfx942
 export SGLANG_PLUGINS=atom_sglang
 export SGLANG_EXTERNAL_MODEL_PACKAGE=atom.plugin.sglang.models
