@@ -3,7 +3,7 @@
 # Example: QWEN4_GPU_IDS=4 bash evaluation/launch_qwen4_35b_a3b_fp8_mi308x_tp1.sh
 set -euo pipefail
 
-export HIP_VISIBLE_DEVICES="${QWEN4_GPU_IDS:-4,5,6,7}"
+export HIP_VISIBLE_DEVICES="${QWEN4_GPU_IDS:-6,7}"
 export CUDA_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES}"
 unset ROCR_VISIBLE_DEVICES
 export PYTHONPATH="/opt/sglang/python:/opt/aiter${PYTHONPATH:+:${PYTHONPATH}}"

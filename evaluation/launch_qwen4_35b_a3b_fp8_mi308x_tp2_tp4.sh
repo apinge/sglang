@@ -32,6 +32,7 @@ TP_SIZE="${TP_SIZE:-2}"
 MTP="${MTP:-1}"
 [[ "$TP_SIZE" == 2 || "$TP_SIZE" == 4 ]] || { echo 'TP_SIZE must be 2 or 4' >&2; exit 2; }
 [[ "$MTP" == 0 || "$MTP" == 1 ]] || { echo 'MTP must be 0 or 1' >&2; exit 2; }
+#   --max-total-tokens "${MAX_TOTAL_TOKENS:-65536}"
 command=(
   "${SERVER_PYTHON:-/usr/bin/python}" -m sglang.launch_server
   --model-path "${MODEL_PATH}"
@@ -47,10 +48,9 @@ command=(
   --mamba-ssm-dtype float32 --kv-cache-dtype auto
   --no-ple-offload-embedding --disable-radix-cache
   --reasoning-parser qwen3 --tool-call-parser qwen3_coder
-  --context-length "${CONTEXT_LENGTH:-32768}"
-  --max-total-tokens "${MAX_TOTAL_TOKENS:-65536}"
-  --chunked-prefill-size "${CHUNKED_PREFILL_SIZE:-8192}"
-  --mem-fraction-static "${MEM_FRACTION_STATIC:-0.80}"
+  --context-length "${CONTEXT_LENGTH:-262144}"
+  --chunked-prefill-size "${CHUNKED_PREFILL_SIZE:-32768}"
+  --mem-fraction-static "${MEM_FRACTION_STATIC:-0.85}"
   --max-running-requests "${MAX_RUNNING_REQUESTS:-32}"
   --cuda-graph-max-bs-decode "${CUDA_GRAPH_MAX_BS_DECODE:-32}"
   --watchdog-timeout 1200
