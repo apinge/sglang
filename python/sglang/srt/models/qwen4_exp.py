@@ -13,6 +13,7 @@ import triton
 import triton.language as tl
 from torch import nn
 
+from sglang.kernels.ops.attention.dsv4.torch_quant import fake_quant_compressed_kv
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
@@ -1718,6 +1719,7 @@ class Qwen4ExpLayerExtensionMixin:
         *,
         seq_parallel: Optional[SeqParallelPlan],
     ):
+        normalized = None
         if seq_parallel is not None:
             pipelined = self._sp_pipelined_mlp_input(
                 hidden_states, residual, seq_parallel
@@ -1730,8 +1732,14 @@ class Qwen4ExpLayerExtensionMixin:
         else:
             if not forward_batch.forward_mode.is_idle():
                 hidden_states = attn_tp_all_reduce(hidden_states)
-            hidden_states = self.attn_hyper_connection.combine(hidden_states, residual)
-        hidden_states, residual = self.mlp_hyper_connection.mix(hidden_states)
+            hidden_states, normalized = (
+                self.attn_hyper_connection.combine_and_normalize(
+                    hidden_states, residual, self.mlp_hyper_connection.hc_norm
+                )
+            )
+        hidden_states, residual = self.mlp_hyper_connection.mix(
+            hidden_states, normalized=normalized
+        )
         if seq_parallel is not None:
             hidden_states = seq_parallel.all_gather(hidden_states)
         return hidden_states, residual
@@ -1930,6 +1938,7 @@ class Qwen4ExpAttentionDecoderLayer(
         from sglang.srt.layers.attention.qsa.glue import build_qsa_indexer
 
         self.is_qsa = is_qwen_qsa(config)
+        self.kv_fp4_quant = config.kv_fp4_quant
         if self.is_qsa:
             self.indexer = build_qsa_indexer(
                 config=config,
@@ -2002,6 +2011,10 @@ class Qwen4ExpAttentionDecoderLayer(
             hidden_states=hidden_states,
             forward_batch=forward_batch,
         )
+
+        if self.kv_fp4_quant:
+            k = fake_quant_compressed_kv(k)
+            v = fake_quant_compressed_kv(v)
 
         if overlap_indexer:
             with torch.cuda.stream(self.alt_stream):

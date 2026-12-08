@@ -68,7 +68,7 @@ class PyHIPAttention:
             and not torch.compiler.is_compiling()
             and not torch.cuda.is_current_stream_capturing()
             and get_tc_piecewise_forward_context() is None
-            and layer.tp_q_head_num in (12, 6, 3)
+            and layer.tp_q_head_num in (12, 8, 6, 3)
             and layer.tp_k_head_num == layer.tp_v_head_num == 1
             and layer.head_dim == layer.v_head_dim == 256
             and layer.logit_cap == 0

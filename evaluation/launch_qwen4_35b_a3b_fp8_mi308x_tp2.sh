@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Qwen4-35B-A3B PTPC FP8, MI308X TP2; conventional TP collectives, no SDMA.
+set -euo pipefail
+
+export HIP_VISIBLE_DEVICES="${QWEN4_GPU_IDS:-4,5,6,7}"
+export CUDA_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES}"
+unset ROCR_VISIBLE_DEVICES
+export PYTHONPATH="/opt/sglang/python:/opt/aiter${PYTHONPATH:+:${PYTHONPATH}}"
+export SGLANG_PLUGINS=none
+unset SGLANG_EXTERNAL_MODEL_PACKAGE SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE
+export SGLANG_USE_AITER=1
+export SGLANG_DISABLE_CUDNN_CHECK=1
+export AITER_MOE_PADDING_SIZE=64
+export SGLANG_ROCM_USE_AITER_LINEAR_SHUFFLE=1
+export SGLANG_ROCM_USE_AITER_LINEAR_FP8HIPB=1
+export SGLANG_USE_AITER_NEW_CA=false
+export SGLANG_USE_IPC_POOL_HANDLE_CACHE=1
+export USE_AITER_COMM=1
+export TVM_FFI_DISABLE_TORCH_C_DLPACK=1
+export SGLANG_QWEN4_SP_SDMA_RS=0
+export SGLANG_QWEN4_SP_SDMA_AG=0
+export SGLANG_QWEN4_SP_SDMA_AG_MOE=0
+export MORI_ENABLE_SDMA=0
+# Qwen3.8's PyHIP GR read supports hidden=2560; Qwen4-35B has hidden=2048.
+export SGLANG_GR_READ_FLYDSL=0
+export SGLANG_USE_PYHIP_QSA=1
+export SGLANG_LOG_QSA_INDEXER_BACKEND=1
+
+MODEL_PATH="${MODEL_PATH:-/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16}"
+MTP="${MTP:-0}"
+[[ "$MTP" == 0 || "$MTP" == 1 ]] || { echo 'MTP must be 0 or 1' >&2; exit 2; }
+command=(
+  "${SERVER_PYTHON:-/usr/bin/python}" -m sglang.launch_server
+  --model-path "${MODEL_PATH}"
+  --tokenizer-path "${TOKENIZER_PATH:-${MODEL_PATH}}"
+  --tokenizer-backend "${TOKENIZER_BACKEND:-huggingface}"
+  --served-model-name Qwen4-35B-A3B
+  --host "${HOST:-127.0.0.1}" --port "${PORT:-30804}"
+  --trust-remote-code --tp-size 2
+  --attention-backend aiter --moe-runner-backend aiter
+  --linear-attn-backend triton
+  --linear-attn-prefill-backend aiter
+  --linear-attn-decode-backend aiter --linear-attn-verify-backend aiter
+  --mamba-ssm-dtype float32 --kv-cache-dtype auto
+  --no-ple-offload-embedding --disable-radix-cache
+  --reasoning-parser qwen3 --tool-call-parser qwen3_coder
+  --context-length "${CONTEXT_LENGTH:-32768}"
+  --max-total-tokens "${MAX_TOTAL_TOKENS:-65536}"
+  --chunked-prefill-size "${CHUNKED_PREFILL_SIZE:-8192}"
+  --mem-fraction-static "${MEM_FRACTION_STATIC:-0.80}"
+  --max-running-requests "${MAX_RUNNING_REQUESTS:-32}"
+  --cuda-graph-max-bs-decode "${CUDA_GRAPH_MAX_BS_DECODE:-32}"
+  --watchdog-timeout 1200
+)
+if [[ "$MTP" == 1 ]]; then
+  command+=(--speculative-algorithm EAGLE --speculative-num-steps 3
+            --speculative-eagle-topk 1 --speculative-num-draft-tokens 4
+            --speculative-moe-runner-backend aiter)
+fi
+command+=("$@")
+printf 'Physical GPUs=%s; TP=2; SDMA=off; MTP=%s\n' "$HIP_VISIBLE_DEVICES" "$MTP"
+printf '%q ' "${command[@]}"
+printf '\n'
+exec "${command[@]}"
