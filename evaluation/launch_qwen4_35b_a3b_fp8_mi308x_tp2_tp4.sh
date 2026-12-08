@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Qwen4-35B-A3B PTPC FP8, MI308X TP2; conventional TP collectives, no SDMA.
+# Qwen4-35B-A3B PTPC FP8, MI308X TP2/TP4; conventional TP collectives, no SDMA.
+# Example: TP_SIZE=4 MTP=1 bash evaluation/launch_qwen4_35b_a3b_fp8_mi308x_tp2_tp4.sh
 set -euo pipefail
 
 export HIP_VISIBLE_DEVICES="${QWEN4_GPU_IDS:-4,5,6,7}"
@@ -27,7 +28,9 @@ export SGLANG_USE_PYHIP_QSA=1
 export SGLANG_LOG_QSA_INDEXER_BACKEND=1
 
 MODEL_PATH="${MODEL_PATH:-/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16}"
-MTP="${MTP:-0}"
+TP_SIZE="${TP_SIZE:-2}"
+MTP="${MTP:-1}"
+[[ "$TP_SIZE" == 2 || "$TP_SIZE" == 4 ]] || { echo 'TP_SIZE must be 2 or 4' >&2; exit 2; }
 [[ "$MTP" == 0 || "$MTP" == 1 ]] || { echo 'MTP must be 0 or 1' >&2; exit 2; }
 command=(
   "${SERVER_PYTHON:-/usr/bin/python}" -m sglang.launch_server
@@ -36,7 +39,7 @@ command=(
   --tokenizer-backend "${TOKENIZER_BACKEND:-huggingface}"
   --served-model-name Qwen4-35B-A3B
   --host "${HOST:-127.0.0.1}" --port "${PORT:-30804}"
-  --trust-remote-code --tp-size 2
+  --trust-remote-code --tp-size "${TP_SIZE}"
   --attention-backend aiter --moe-runner-backend aiter
   --linear-attn-backend triton
   --linear-attn-prefill-backend aiter
@@ -58,7 +61,7 @@ if [[ "$MTP" == 1 ]]; then
             --speculative-moe-runner-backend aiter)
 fi
 command+=("$@")
-printf 'Physical GPUs=%s; TP=2; SDMA=off; MTP=%s\n' "$HIP_VISIBLE_DEVICES" "$MTP"
+printf 'Physical GPUs=%s; TP=%s; SDMA=off; MTP=%s\n' "$HIP_VISIBLE_DEVICES" "$TP_SIZE" "$MTP"
 printf '%q ' "${command[@]}"
 printf '\n'
 exec "${command[@]}"

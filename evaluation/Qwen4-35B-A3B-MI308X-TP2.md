@@ -69,13 +69,20 @@ HC CUDA Graph 微基准（GPU 6、BF16、HC=4/hidden=2048/lowrank=256；单位 �
 
 ## 启动脚本
 
-新脚本：`/opt/sglang/evaluation/launch_qwen4_35b_a3b_fp8_mi308x_tp2.sh`。
+新脚本：`/opt/sglang/evaluation/launch_qwen4_35b_a3b_fp8_mi308x_tp2_tp4.sh`。
 
 ```bash
-bash /opt/sglang/evaluation/launch_qwen4_35b_a3b_fp8_mi308x_tp2.sh
+bash /opt/sglang/evaluation/launch_qwen4_35b_a3b_fp8_mi308x_tp2_tp4.sh
 ```
 
-验证时显式使用物理 GPU 4、5；端口 30804，仅本机监听；32K context、64K token pool、32 并发；PLE BF16 在 GPU；target-only；SDMA 关闭。整理提交时保留用户对脚本的最新修改：默认可见 GPU 为 `4,5,6,7`，`--tp-size` 仍为 2；可用 `QWEN4_GPU_IDS=4,5` 显式选择验证用卡。MTP 可用 `MTP=1` 选择，独立验证结果如下。
+脚本现支持 `TP_SIZE=2` 或 `TP_SIZE=4`，默认 `TP_SIZE=2`、`MTP=1`；`MTP=0` 关闭推测解码。默认可见 GPU 保留为 `4,5,6,7`，TP2 可用 `QWEN4_GPU_IDS=4,5` 显式限定用卡。端口 30804，仅本机监听；32K context、64K token pool、32 并发；PLE BF16 在 GPU；SDMA 关闭。下文历史成绩来自 TP2 的 target-only 与 MTP 独立验证，未测 TP4 准确率。
+
+```bash
+# TP4 + MTP（默认开启）
+TP_SIZE=4 bash /opt/sglang/evaluation/launch_qwen4_35b_a3b_fp8_mi308x_tp2_tp4.sh
+# 重现 TP2 target-only 配置
+TP_SIZE=2 MTP=0 QWEN4_GPU_IDS=4,5 bash /opt/sglang/evaluation/launch_qwen4_35b_a3b_fp8_mi308x_tp2_tp4.sh
+```
 
 ## GSM8K：用户指定的现有评测脚本
 
@@ -94,7 +101,7 @@ bash /opt/sglang/evaluation/run_gsm8k.sh
 
 # MTP 实例示例（需在另一个终端启动，与默认服务使用不同 GPU/端口）。
 QWEN4_GPU_IDS=6,7 PORT=30806 MTP=1 \
-bash /opt/sglang/evaluation/launch_qwen4_35b_a3b_fp8_mi308x_tp2.sh
+bash /opt/sglang/evaluation/launch_qwen4_35b_a3b_fp8_mi308x_tp2_tp4.sh
 QWEN4_GPU_IDS=6,7 BENCH_PORT=30806 \
 bash /opt/sglang/evaluation/run_qwen4_35b_a3b_tp2_gsm8k.sh
 ```
