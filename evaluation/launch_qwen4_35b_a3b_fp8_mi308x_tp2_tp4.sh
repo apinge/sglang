@@ -2,6 +2,14 @@
 # Qwen4-35B-A3B PTPC FP8, MI308X TP2/TP4; conventional TP collectives, no SDMA.
 # Example: TP_SIZE=4 MTP=1 bash evaluation/launch_qwen4_35b_a3b_fp8_mi308x_tp2_tp4.sh
 set -euo pipefail
+# In Docker image that ships both pure SGLang and the ATOM sglang plugin,
+# By default, during the sglang server launch, ATOM sglang plugin will be loaded automatically.
+# We can force pure SGLang by setting following environment variables at beginning of launch script:
+# - SGLANG_PLUGINS=none: allowlist matches no plugin, so none are loaded
+# - unsetting external model/mm processor package overrides from ATOM sglang plugin
+export SGLANG_PLUGINS=none
+unset SGLANG_EXTERNAL_MODEL_PACKAGE
+unset SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE
 
 export HIP_VISIBLE_DEVICES="${QWEN4_GPU_IDS:-4,5,6,7}"
 export CUDA_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES}"
@@ -45,6 +53,7 @@ command=(
   --linear-attn-backend triton
   --linear-attn-prefill-backend aiter
   --linear-attn-decode-backend aiter --linear-attn-verify-backend aiter
+  --disable-radix-cache
   --mamba-ssm-dtype float32 --kv-cache-dtype auto
   --no-ple-offload-embedding --disable-radix-cache
   --reasoning-parser qwen3 --tool-call-parser qwen3_coder

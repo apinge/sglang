@@ -2,6 +2,14 @@
 # Qwen4-35B-A3B PTPC FP8, MI308X TP1; launch parameters from /opt/tp1.md.
 # Example: QWEN4_GPU_IDS=4 bash evaluation/launch_qwen4_35b_a3b_fp8_mi308x_tp1.sh
 set -euo pipefail
+# In Docker image that ships both pure SGLang and the ATOM sglang plugin,
+# By default, during the sglang server launch, ATOM sglang plugin will be loaded automatically.
+# We can force pure SGLang by setting following environment variables at beginning of launch script:
+# - SGLANG_PLUGINS=none: allowlist matches no plugin, so none are loaded
+# - unsetting external model/mm processor package overrides from ATOM sglang plugin
+export SGLANG_PLUGINS=none
+unset SGLANG_EXTERNAL_MODEL_PACKAGE
+unset SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE
 
 export HIP_VISIBLE_DEVICES="${QWEN4_GPU_IDS:-6,7}"
 export CUDA_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES}"
