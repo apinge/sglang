@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Qwen4-35B-A3B FP8, MI308X TP1; launch parameters from /opt/tp1.md.
+# Qwen4-35B-A3B PTPC FP8, MI308X TP1; launch parameters from /opt/tp1.md.
 # Example: QWEN4_GPU_IDS=4 bash evaluation/launch_qwen4_35b_a3b_fp8_mi308x_tp1.sh
 set -euo pipefail
 
@@ -27,8 +27,8 @@ export SGLANG_GR_READ_FLYDSL=0
 export SGLANG_USE_PYHIP_QSA=1
 export SGLANG_LOG_QSA_INDEXER_BACKEND=1
 
-# Local copy of the Qwen/Qwen4-35B-A3B-FP8 checkpoint in /opt/tp1.md.
-MODEL_PATH="${MODEL_PATH:-/models/Qwen4-35B-A3B-FP8}"
+# Use the same PTPC FP8 / BF16 PLE checkpoint as the TP2/TP4 launcher.
+MODEL_PATH="${MODEL_PATH:-/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16}"
 command=(
   "${SERVER_PYTHON:-/usr/bin/python}" -m sglang.launch_server
   --model-path "${MODEL_PATH}"
