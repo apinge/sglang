@@ -196,6 +196,8 @@ def http_json(url):
 
 
 def wait_ready(server, url, case, model_path, served_name, timeout):
+    # Qwen3.8 launch scripts run with radix cache enabled (#120), as do DFlash cases.
+    radix_enabled = case[3] == "dflash" or case[0].startswith("Qwen3.8-")
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if server.poll() is not None:
@@ -217,7 +219,7 @@ def wait_ready(server, url, case, model_path, served_name, timeout):
             != {"base": None, "dflash": "DFLASH", "mtp": "EAGLE", "rfork": None}[
                 case[3]
             ]
-            or bool(args.get("disable_radix_cache")) != (case[3] != "dflash")
+            or bool(args.get("disable_radix_cache")) != (not radix_enabled)
             or args.get("mm_feature_transport") != "cuda_ipc"
         ):
             raise ValueError(
