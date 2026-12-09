@@ -104,10 +104,13 @@ CASES = [
 # Off the daily schedule, CI runs these only when selected explicitly: they take
 # four GPUs and check startup paths rather than serving accuracy or speed.
 DAILY_ONLY_CASES = {"Qwen3.8-Flash-TP2-RFork"}
-# Radix-cache performance workloads; the launcher enables the cache for them.
+# Shared-prefix performance workloads; the launcher enables radix cache for them.
 CACHE_HIT_CASES = {
     "Qwen3.5-35B-TP2-C1": dict(
-        INPUT_TOKENS="12000", OUTPUT_TOKENS="100", CACHE_HIT_RATE="0.42"
+        DATASET_NAME="generated-shared-prefix",
+        INPUT_TOKENS="12000",
+        OUTPUT_TOKENS="100",
+        PREFIX_TOKENS="5040",
     ),
 }
 # Daily pressure already exercises their launcher through the base case.
@@ -410,45 +413,6 @@ def validate_performance(path, prompts, output_tokens, speculative=False):
             "accept_length",
         )
         if key in data
-    }
-
-
-def validate_one_batch_performance(
-    path, prompts, input_tokens, output_tokens, hit_rate
-):
-    records = [
-        json.loads(line) for line in path.read_text().splitlines() if line.strip()
-    ]
-    if len(records) != prompts:
-        raise ValueError(f"Expected {prompts} single-request benchmark records")
-    expected = {
-        "batch_size": 1,
-        "input_len": input_tokens,
-        "output_len": output_tokens,
-        "total_output_tokens": output_tokens,
-        "cache_hit_rate": hit_rate,
-    }
-    total_time = total_ttft = 0.0
-    for i, record in enumerate(records, 1):
-        for key, value in expected.items():
-            if record.get(key) != value:
-                raise ValueError(
-                    f"Request {i}: expected {key}={value}, got {record.get(key)}"
-                )
-        elapsed, ttft = record["latency"], record["last_ttft"]
-        if not (math.isfinite(elapsed) and 0 < ttft < elapsed):
-            raise ValueError(f"Invalid timing for request {i}")
-        total_time += elapsed
-        total_ttft += ttft
-    return {
-        "completed": prompts,
-        "mean_ttft_ms": 1000 * total_ttft / prompts,
-        "mean_tpot_ms": 1000
-        * (total_time - total_ttft)
-        / (prompts * (output_tokens - 1)),
-        "output_throughput": prompts * output_tokens / total_time,
-        "request_throughput": prompts / total_time,
-        "cache_hit_rate": hit_rate,
     }
 
 
@@ -888,19 +852,11 @@ def run_case(case, args, directory, row):
                         raise ValueError(
                             f"Incomplete concurrency pressure run: completed levels {completed}"
                         )
-                elif phase_env.get("CACHE_HIT_RATE"):
-                    row[phase] = validate_one_batch_performance(
-                        directory / "performance.jsonl",
-                        int(phase_env.get("NUM_PROMPTS", 128)),
-                        int(phase_env["INPUT_TOKENS"]),
-                        int(phase_env["OUTPUT_TOKENS"]),
-                        float(phase_env["CACHE_HIT_RATE"]),
-                    )
                 else:
                     row[phase] = validate_performance(
                         directory / "performance.jsonl",
                         int(phase_env.get("NUM_PROMPTS", 128)),
-                        output_tokens,
+                        int(phase_env.get("OUTPUT_TOKENS", output_tokens)),
                         speculative=mode != "base",
                     )
             except Exception as exc:

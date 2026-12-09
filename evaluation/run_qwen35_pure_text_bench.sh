@@ -19,24 +19,12 @@ echo "max concurrency: ${max_concurrency}"
 echo "num prompts: ${num_prompts}"
 echo "dataset-name: ${dataset_name}"
 
-if [[ -n "${CACHE_HIT_RATE:-}" ]]; then
-    # Each batch-size entry is a separate, sequentially measured request.
-    run_batches() {
-        local count="$1" output_len="$2" result="$3" i
-        local batch_sizes=()
-        for ((i=0; i<count; i++)); do batch_sizes+=(1); done
-        python3 -m sglang.benchmark.one_batch_server \
-            --model-path None --base-url "http://${host}:${port}" --local-tokenizer-path "$model" \
-            --dataset-name "$dataset_name" --seed "${BENCH_SEED:-42}" \
-            --dataset-path "${DATASET_PATH:-/models/benchmark_datasets/ShareGPT_V3_unfiltered_cleaned_split.json}" \
-            --batch-size "${batch_sizes[@]}" --input-len "$input_tokens" --output-len "$output_len" \
-            --skip-warmup --cache-hit-rate "$CACHE_HIT_RATE" --result-filename "$result" 2>&1 | tee -a "$log_file"
-    }
-    if (( warmup_requests > 0 )); then
-        run_batches "$warmup_requests" 32 /dev/null
-    fi
-    run_batches "$num_prompts" "$output_tokens" "${BENCH_OUTPUT_FILE:-performance.jsonl}"
-    exit 0
+gsp_args=()
+if [[ "${dataset_name}" == generated-shared-prefix ]]; then
+    # One shared PREFIX_TOKENS system prompt; each request appends a unique question.
+    gsp_args=(--gsp-num-groups 1 --gsp-prompts-per-group "${num_prompts}"
+        --gsp-system-prompt-len "${PREFIX_TOKENS}" --gsp-question-len "$((input_tokens - PREFIX_TOKENS))"
+        --gsp-output-len "${output_tokens}" --cache-report)
 fi
 
 python3 -m sglang.bench_serving \
@@ -55,4 +43,4 @@ python3 -m sglang.bench_serving \
     --random-output-len "${output_tokens}" \
     --random-range-ratio 1.0 \
     --warmup-requests "${warmup_requests}" \
-    --max-concurrency "${max_concurrency}" 2>&1 | tee "${log_file}"
+    --max-concurrency "${max_concurrency}" "${gsp_args[@]}" 2>&1 | tee "${log_file}"

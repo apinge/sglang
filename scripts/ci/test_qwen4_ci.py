@@ -97,34 +97,6 @@ def test_unlimited_benchmark_metadata_does_not_break_summary_json(tmp_path):
     assert metrics["output_throughput"] == 100 and "request_rate" not in metrics
 
 
-def one_batch_record():
-    return dict(
-        batch_size=1,
-        input_len=12000,
-        output_len=100,
-        total_output_tokens=100,
-        cache_hit_rate=0.42,
-        latency=1.0,
-        last_ttft=0.1,
-    )
-
-
-@pytest.mark.parametrize(
-    "field,value",
-    [
-        ("input_len", 11999),
-        ("cache_hit_rate", 0.4199),
-        ("cache_hit_rate", None),
-    ],
-)
-def test_c1_case_checks_each_native_record(tmp_path, field, value):
-    path = tmp_path / "performance.jsonl"
-    good = one_batch_record()
-    path.write_text(json.dumps(good) + "\n" + json.dumps({**good, field: value}))
-    with pytest.raises(ValueError, match="Request 2"):
-        ci.validate_one_batch_performance(path, 2, 12000, 100, 0.42)
-
-
 def test_fresh_results_required_and_unknown_cases_rejected(tmp_path):
     for argv, message in [
         (["--case", "unknown"], "Unknown cases"),
@@ -546,15 +518,12 @@ def test_qwen35_pure_text_workload(
             assert int(env.get("NUM_PROMPTS", 128)) == prompts
             assert int(env.get("MAX_CONCURRENCY", 1)) == concurrency
             if case_id == "Qwen3.5-35B-TP2-C1":
-                assert env["CACHE_HIT_RATE"] == "0.42"
-                (directory / "performance.jsonl").write_text(
-                    (json.dumps(one_batch_record()) + "\n") * prompts
-                )
-                return
+                assert env["DATASET_NAME"] == "generated-shared-prefix"
+                assert env["PREFIX_TOKENS"] == "5040"
             result = dict(
                 completed=prompts,
                 errors=[""] * prompts,
-                output_lens=[500] * prompts,
+                output_lens=[int(env.get("OUTPUT_TOKENS", 500))] * prompts,
                 mean_ttft_ms=100,
                 mean_tpot_ms=2,
                 output_throughput=100,
