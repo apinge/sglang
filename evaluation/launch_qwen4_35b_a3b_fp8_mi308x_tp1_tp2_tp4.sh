@@ -45,7 +45,7 @@ command=(
   --tokenizer-path "${TOKENIZER_PATH:-${MODEL_PATH}}"
   --tokenizer-backend "${TOKENIZER_BACKEND:-huggingface}"
   --served-model-name Qwen4-35B-A3B
-  --host "${HOST:-127.0.0.1}" --port "${PORT:-30804}"
+  --host "${HOST:-127.0.0.1}" --port "${PORT:-7080}"
   --trust-remote-code --tp-size "${TP_SIZE}"
   --attention-backend aiter --moe-runner-backend aiter
   --linear-attn-backend triton
