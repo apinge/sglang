@@ -279,6 +279,8 @@ Performance uses 10 warmup requests. `Qwen3.5-35B-TP2-Base` runs
 `run_qwen35_pure_text_bench.sh` with 256 random requests at concurrency 8.
 Other serving cases use 128 random requests at concurrency 1.
 Qwen3.5 uses 8,000 input / 500 output tokens, and Qwen3.8 uses 12,000 / 350.
+The 35B TP2 base case also sends eight requests at concurrency 1 with exactly 5,000 input IDs each and radix caching disabled.
+Each prompt fits in the existing 32,768-token prefill chunk. CI checks each input length and reports mean TTFT.
 Accuracy scores 200 examples and enforces the recorded gate.
 `Qwen3.5-35B-TP2-Base` also fails when its server log does not show the FlyDSL GDN decode or, after the full
 performance phase, the SDMA all-reduce overlap, so a missing mori cannot pass silently.

@@ -97,6 +97,13 @@ def test_unlimited_benchmark_metadata_does_not_break_summary_json(tmp_path):
     assert metrics["output_throughput"] == 100 and "request_rate" not in metrics
 
 
+def test_prefill_5k_rejects_prompts_that_only_average_5000_tokens(tmp_path):
+    path = tmp_path / "performance.jsonl"
+    path.write_text(json.dumps({"input_lens": [4999, 5001]}))
+    with pytest.raises(ValueError, match="exactly 5000"):
+        ci.validate_performance(path, 2, 500, input_tokens=5000)
+
+
 def test_fresh_results_required_and_unknown_cases_rejected(tmp_path):
     for argv, message in [
         (["--case", "unknown"], "Unknown cases"),
@@ -513,12 +520,19 @@ def test_qwen35_pure_text_workload(
 
     def run_phase(script, directory, env, server, timeout):
         if script == "run_qwen35_pure_text_bench.sh":
-            assert int(env.get("NUM_PROMPTS", 128)) == prompts
-            assert int(env.get("MAX_CONCURRENCY", 1)) == concurrency
+            count, expected_concurrency = prompts, concurrency
+            if directory.name == "prefill_5k":
+                count, expected_concurrency = (2 if smoke else 8), 1
+                assert env["INPUT_TOKENS"] == "5000"
+                assert env["DATASET_NAME"] == "random-ids"
+                assert env["BENCH_TOKENIZE_PROMPT"] == "1"
+            assert int(env.get("NUM_PROMPTS", 128)) == count
+            assert int(env.get("MAX_CONCURRENCY", 1)) == expected_concurrency
             result = dict(
-                completed=prompts,
-                errors=[""] * prompts,
-                output_lens=[500] * prompts,
+                completed=count,
+                errors=[""] * count,
+                input_lens=[int(env.get("INPUT_TOKENS", 8000))] * count,
+                output_lens=[500] * count,
                 mean_ttft_ms=100,
                 mean_tpot_ms=2,
                 output_throughput=100,
@@ -538,6 +552,7 @@ def test_qwen35_pure_text_workload(
     ci.run_case(case, args, tmp_path, row)
     assert row["errors"] == []
     assert row["performance"]["completed"] == prompts
+    assert ("prefill_5k" in row) == (case_id == "Qwen3.5-35B-TP2-Base")
 
 
 QWEN35_TP2_OPTIMIZED_LOG = (

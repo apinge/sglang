@@ -32,6 +32,7 @@ python3 -m sglang.bench_serving \
     --port "${port}" \
     --num-prompts "${num_prompts}" \
     --random-input-len "${input_tokens}" \
+    ${BENCH_TOKENIZE_PROMPT:+--tokenize-prompt} \
     --random-output-len "${output_tokens}" \
     --random-range-ratio 1.0 \
     --warmup-requests "${warmup_requests}" \

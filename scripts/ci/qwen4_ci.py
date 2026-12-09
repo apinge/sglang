@@ -356,11 +356,17 @@ def check_required_log_lines(path, name, performance_ran):
         raise ValueError("; ".join(missing) + " (see server.log)")
 
 
-def validate_performance(path, prompts, output_tokens, speculative=False):
+def validate_performance(
+    path, prompts, output_tokens, speculative=False, input_tokens=None
+):
     lines = [line for line in Path(path).read_text().splitlines() if line.strip()]
     if len(lines) != 1:
         raise ValueError("Expected one fresh performance record")
     data = json.loads(lines[0])
+    if input_tokens is not None and data.get("input_lens") != [input_tokens] * prompts:
+        raise ValueError(
+            f"Expected every prompt to contain exactly {input_tokens} tokens"
+        )
     if (
         data.get("completed") != prompts
         or data.get("errors") != [""] * prompts
@@ -776,13 +782,10 @@ def run_case(case, args, directory, row):
         else:
             phases = []
             if not args.accuracy_only:
-                phases.append(
-                    (
-                        "performance",
-                        f"run_qwen{'38' if q38 else '35'}_pure_text_bench.sh",
-                        3600,
-                    )
-                )
+                bench = f"run_qwen{'38' if q38 else '35'}_pure_text_bench.sh"
+                phases.append(("performance", bench, 3600))
+                if name == "Qwen3.5-35B-TP2-Base":
+                    phases.append(("prefill_5k", bench, 3600))
             phases.append(("accuracy", "run_gsm8k.sh", 7200))
         # Reuse the same model process, after the existing text workloads.
         phases.append(("multimodal", "run_multimodal_test.sh", 240))
@@ -790,14 +793,28 @@ def run_case(case, args, directory, row):
             if phase == "multimodal":
                 row[phase] = {"status": "failed"}
             phase_env = env
+            phase_dir = directory
             if (
                 phase == "performance"
                 and name == "Qwen3.5-35B-TP2-Base"
                 and not args.smoke
             ):
                 phase_env = dict(env, MAX_CONCURRENCY="8", NUM_PROMPTS="256")
+            elif phase == "prefill_5k":
+                phase_dir = directory / phase
+                phase_dir.mkdir()
+                phase_env = dict(
+                    env,
+                    DATASET_NAME="random-ids",
+                    BENCH_TOKENIZE_PROMPT="1",
+                    INPUT_TOKENS="5000",
+                    MAX_CONCURRENCY="1",
+                    NUM_PROMPTS="2" if args.smoke else "8",
+                    WARMUP_REQUESTS="1",
+                    BENCH_OUTPUT_FILE=str(phase_dir / "performance.jsonl"),
+                )
             try:
-                run_phase(script, directory, phase_env, server, timeout)
+                run_phase(script, phase_dir, phase_env, server, timeout)
                 if phase == "accuracy":
                     row[phase] = validate_accuracy(directory / "gsm8k.json", args.smoke)
                     check_accuracy_gate(row[phase]["score"], baseline, args.smoke)
@@ -831,10 +848,11 @@ def run_case(case, args, directory, row):
                         )
                 else:
                     row[phase] = validate_performance(
-                        directory / "performance.jsonl",
+                        phase_env["BENCH_OUTPUT_FILE"],
                         int(phase_env.get("NUM_PROMPTS", 128)),
                         output_tokens,
                         speculative=mode != "base",
+                        input_tokens=5000 if phase == "prefill_5k" else None,
                     )
             except Exception as exc:
                 row["errors"].append(f"{phase}: {exc}")
@@ -920,6 +938,11 @@ def summary(output, rows, args, errors):
                 + f" | {multimodal_status(row)} |\n"
             )
     for row in rows:
+        if prefill := row.get("prefill_5k"):
+            text += (
+                f"\n{row['case']} 5K prefill (concurrency 1): "
+                f"mean TTFT {prefill['mean_ttft_ms']:.3f} ms.\n"
+            )
         rfork = row.get("rfork")
         if rfork:
             text += (
