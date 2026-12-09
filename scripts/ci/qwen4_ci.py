@@ -113,8 +113,6 @@ CACHE_HIT_CASES = {
         PREFIX_TOKENS="5040",
     ),
 }
-# Daily pressure already exercises their launcher through the base case.
-PR_ONLY_CASES = set(CACHE_HIT_CASES)
 # R-Fork validates startup and transferred weights; serving cases also test images.
 MULTIMODAL_CASES = {case[0] for case in CASES if case[3] != "rfork"}
 
@@ -127,8 +125,9 @@ def matrix_cases(selected, event_name):
         raise ValueError(f"Unknown cases: {', '.join(sorted(unknown))}")
     if selected:
         return [name for name in ids if name in selected]
-    excluded = PR_ONLY_CASES if event_name == "schedule" else DAILY_ONLY_CASES
-    return [name for name in ids if name not in excluded]
+    return [
+        name for name in ids if event_name == "schedule" or name not in DAILY_ONLY_CASES
+    ]
 
 
 def write_json(path, value):

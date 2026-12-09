@@ -641,9 +641,7 @@ def test_daily_only_cases_run_on_schedule_or_when_selected():
     daily = ci.DAILY_ONLY_CASES
     assert daily <= set(ids)
     assert ci.matrix_cases(set(), "pull_request") == [i for i in ids if i not in daily]
-    assert ci.matrix_cases(set(), "schedule") == [
-        i for i in ids if i not in ci.PR_ONLY_CASES
-    ]
+    assert ci.matrix_cases(set(), "schedule") == ids
     assert ci.matrix_cases(set(daily), "pull_request") == [i for i in ids if i in daily]
     with pytest.raises(ValueError, match="Unknown cases"):
         ci.matrix_cases({"bogus"}, "schedule")
