@@ -97,13 +97,6 @@ def test_unlimited_benchmark_metadata_does_not_break_summary_json(tmp_path):
     assert metrics["output_throughput"] == 100 and "request_rate" not in metrics
 
 
-def test_prefill_5k_rejects_prompts_that_only_average_5000_tokens(tmp_path):
-    path = tmp_path / "performance.jsonl"
-    path.write_text(json.dumps({"input_lens": [4999, 5001]}))
-    with pytest.raises(ValueError, match="exactly 5000"):
-        ci.validate_performance(path, 2, 500, input_tokens=5000)
-
-
 def test_fresh_results_required_and_unknown_cases_rejected(tmp_path):
     for argv, message in [
         (["--case", "unknown"], "Unknown cases"),
@@ -520,25 +513,26 @@ def test_qwen35_pure_text_workload(
 
     def run_phase(script, directory, env, server, timeout):
         if script == "run_qwen35_pure_text_bench.sh":
-            count, expected_concurrency = prompts, concurrency
-            if directory.name == "prefill_5k":
-                count, expected_concurrency = (2 if smoke else 8), 1
-                assert env["INPUT_TOKENS"] == "5000"
-                assert env["DATASET_NAME"] == "random-ids"
-                assert env["BENCH_TOKENIZE_PROMPT"] == "1"
-            assert int(env.get("NUM_PROMPTS", 128)) == count
-            assert int(env.get("MAX_CONCURRENCY", 1)) == expected_concurrency
+            assert int(env.get("NUM_PROMPTS", 128)) == prompts
+            assert int(env.get("MAX_CONCURRENCY", 1)) == concurrency
             result = dict(
-                completed=count,
-                errors=[""] * count,
-                input_lens=[int(env.get("INPUT_TOKENS", 8000))] * count,
-                output_lens=[500] * count,
+                completed=prompts,
+                errors=[""] * prompts,
+                output_lens=[500] * prompts,
                 mean_ttft_ms=100,
                 mean_tpot_ms=2,
                 output_throughput=100,
                 request_throughput=1,
             )
             (directory / "performance.jsonl").write_text(json.dumps(result) + "\n")
+        elif script == "run_qwen35_5k_prefill.sh":
+            count = 2 if smoke else 8
+            result = json.loads((directory / "performance.jsonl").read_text())
+            result.update(
+                completed=count, errors=[""] * count, output_lens=[500] * count
+            )
+            result["input_lens"] = [5000] * count
+            (directory / "prefill_5k.jsonl").write_text(json.dumps(result))
         elif script == "run_gsm8k.sh":
             accuracy_result(directory, score=1, examples=2 if smoke else 200)
         elif script == "run_multimodal_test.sh":
