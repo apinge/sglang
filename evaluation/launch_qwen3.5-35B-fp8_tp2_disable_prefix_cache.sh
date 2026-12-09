@@ -64,6 +64,8 @@ model="${MODEL_PATH:-/models/Qwen3.5-35B-A3B-PTPC-FP8/}"
   --enable-strict-thinking \
   --kv-cache-dtype fp8_e4m3 \
   --disable-radix-cache \
+  --enable-aiter-allreduce-fusion \
+  --disable-aiter-allreduce-fusion-in-prefill \
   --watchdog-timeout 1200 \
   2>&1 | tee "${LOG_FILE:-${ROOT}/logs/server/qwen3.5-35B-fp8_tp2_disable_prefix_cache.log}"
   # --linear-attn-backend aiter \
