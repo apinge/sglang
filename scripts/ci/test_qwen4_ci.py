@@ -645,3 +645,60 @@ def test_daily_only_cases_run_on_schedule_or_when_selected():
     assert ci.matrix_cases(set(daily), "pull_request") == [i for i in ids if i in daily]
     with pytest.raises(ValueError, match="Unknown cases"):
         ci.matrix_cases({"bogus"}, "schedule")
+
+
+@pytest.mark.parametrize(
+    ("case_name", "disable_radix_cache", "expected_ok"),
+    [
+        ("Qwen3.8-Flash-TP2-Base", False, True),
+        ("Qwen3.8-Flash-TP2-Base", True, False),
+        ("Qwen3.8-Flash-TP2-MTP", False, True),
+        ("Qwen3.8-Flash-TP2-RFork", False, True),
+        ("Qwen3.5-35B-TP2-Base", True, True),
+        ("Qwen3.5-35B-TP2-Base", False, False),
+        ("Qwen3.5-35B-TP1-DFlash", False, True),
+    ],
+)
+def test_wait_ready_radix_cache_expectation(
+    monkeypatch, tmp_path, case_name, disable_radix_cache, expected_ok
+):
+    case = next(c for c in ci.CASES if c[0] == case_name)
+    model_path = tmp_path / case[1]
+    served_name = f"qwen4-{case_name}"
+    spec_algo = {"base": None, "dflash": "DFLASH", "mtp": "EAGLE", "rfork": None}[
+        case[3]
+    ]
+
+    class FakeServer:
+        returncode = None
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(ci, "urlopen", lambda *a, **kw: contextlib.nullcontext())
+
+    def fake_http_json(url):
+        if url.endswith("/v1/models"):
+            return {"data": [{"id": served_name}]}
+        return {
+            "server_args": {
+                "model_path": str(model_path),
+                "tp_size": case[2],
+                "speculative_algorithm": spec_algo,
+                "disable_radix_cache": disable_radix_cache,
+                "mm_feature_transport": "cuda_ipc",
+            }
+        }
+
+    monkeypatch.setattr(ci, "http_json", fake_http_json)
+    if expected_ok:
+        info = ci.wait_ready(
+            FakeServer(), "http://127.0.0.1:7080", case, model_path, served_name, 5
+        )
+        assert info["server_args"]["disable_radix_cache"] is disable_radix_cache
+    else:
+        with pytest.raises(ValueError, match="Endpoint does not match"):
+            ci.wait_ready(
+                FakeServer(), "http://127.0.0.1:7080", case, model_path, served_name, 5
+            )
+
