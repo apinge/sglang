@@ -20,7 +20,7 @@ from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[2]
 EVALUATION = ROOT / "evaluation"
-CLIENT_SHA = "fc6ddbbf7aac80167ea04cc00bf200af8adf2b85"
+CLIENT_SHA = "e41e8cf0a07b9e2759806ce9f6a060ef50abe656"
 PRESSURE_BENCHMARK = "benchmark_example-20261013-363695ea/concurrency"
 GSM8K_MAX_RELATIVE_DROP = 0.03
 # R-Fork transfer groups listen on the seed; keep them outside the default
