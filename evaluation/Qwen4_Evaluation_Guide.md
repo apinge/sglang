@@ -334,62 +334,55 @@ python3 -m sglang.benchmark.serving \
 
 ## Qwen4 35B Evaluation
 
-Use the `feat/qwen4-35b-a3b-mi308x-tp2` branch and run from `evaluation/`.
-The launchers enable EAGLE MTP 3/1/4 and 256K context, with SDMA disabled.
-Run one configuration at a time. The shared TP1/TP2/TP4 launcher uses port `30804` and served model name `Qwen4-35B-A3B`;
-the standalone TP1 launcher defaults to port `30000` and uses the model path as its served model name.
+Target model: [yinfeliu/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16](https://huggingface.co/yinfeliu/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16).
+
+Run from `evaluation/`. TP1/TP2/TP4 use the same launcher, model path
+`/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16`, port `7080` and served model name `Qwen4-35B-A3B`.
+The defaults are TP2, EAGLE MTP 3/1/4 and 256K context, with SDMA disabled.
+Run one configuration at a time; override `MODEL_PATH` or `PORT` as needed.
 
 ### Launch server
 
 ```bash
-# PTPC FP8: TP1 + MTP using the shared launch configuration
+# TP1 + MTP
 TP_SIZE=1 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
 
-# PTPC FP8: TP2 + MTP (default)
+# TP2 + MTP (default)
 TP_SIZE=2 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
 
-# PTPC FP8: TP2 target-only
+# TP2 target-only
 TP_SIZE=2 MTP=0 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
 
-# PTPC FP8: TP4 + MTP
+# TP4 + MTP
 TP_SIZE=4 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
-
-# PTPC FP8: standalone TP1 + MTP
-bash launch_qwen4_35b_a3b_fp8_mi308x_tp1.sh
 ```
-
-TP1, TP2 and TP4 all default to `/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16`.
-Override with `MODEL_PATH` as needed.
 
 ### Run benchmark
 
-Reuse the existing text benchmark with the Qwen4 model and endpoint:
+Use the same workload for TP1/TP2/TP4: 8,000 input tokens, 500 output tokens,
+128 requests at concurrency 8, with 10 warmup requests.
 
 ```bash
 BENCH_MODEL=/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16 \
-BENCH_SERVED_MODEL=Qwen4-35B-A3B BENCH_PORT=30804 \
-bash run_qwen38_pure_text_bench.sh
+BENCH_SERVED_MODEL=Qwen4-35B-A3B BENCH_PORT=7080 \
+INPUT_TOKENS=8000 OUTPUT_TOKENS=500 MAX_CONCURRENCY=8 \
+NUM_PROMPTS=128 WARMUP_REQUESTS=10 DATASET_NAME=random \
+bash run_qwen35_pure_text_bench.sh
 ```
-
-For the standalone TP1 launcher, use `BENCH_PORT=30000` and
-`BENCH_SERVED_MODEL=/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16` in the benchmark and GSM8K commands.
 
 ### Run GSM8K
 
-Use the shared evaluator directly; defaults are 200 questions, 5-shot and temperature 0.
-Use a fresh result directory for each run.
+Use the shared evaluator for all TP sizes; defaults are 200 questions, 5-shot and temperature 0.
+Use a fresh result directory for each run. If the server's `PORT` is overridden,
+set `BENCH_PORT` to the same value for both benchmark and GSM8K.
 
 ```bash
 PYTHONPATH=/opt/sglang/python:/opt/aiter \
 HIP_VISIBLE_DEVICES=4,5 CUDA_VISIBLE_DEVICES=4,5 \
-BENCH_PORT=30804 BENCH_SERVED_MODEL=Qwen4-35B-A3B \
+BENCH_PORT=7080 BENCH_SERVED_MODEL=Qwen4-35B-A3B \
 GSM8K_OUTPUT_DIR="gsm8k-qwen4-$(date -u +%Y%m%dT%H%M%SZ)" \
 bash run_gsm8k.sh
 ```
-
-Recorded MI308X TP2 results: **99.0% (198/200) target-only**, **98.5% (197/200) with MTP**,
-both with zero request errors. Those runs used 32K context, 8K prefill chunks and a 64K total-token cap;
-they do not validate TP1, TP4 or 256K requests. The CI matrix below currently covers Qwen3.5/Qwen3.8.
 
 <details>
 <summary>Qwen 3.5 & Qwen 3.8 CI Overview</summary>
