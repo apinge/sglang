@@ -353,7 +353,7 @@ The default performance workload uses 10 warmup requests. `Qwen3.5-35B-TP2-Base`
 `run_qwen35_pure_text_bench.sh` with 256 random requests at concurrency 8.
 Other serving cases use 128 random requests at concurrency 1.
 `Qwen3.5-35B-TP2-Base-5K` uses these defaults with radix caching disabled and sends ShareGPT token IDs directly.
-It checks for 5,000 input and 500 output tokens per request. Daily pressure uses the 35B TP2 base case.
+It checks for 5,000 input and 100 output tokens per request. Daily pressure uses the 35B TP2 base case.
 The other Qwen3.5 workloads use 8,000 input / 500 output tokens, and Qwen3.8 uses 12,000 / 350.
 Accuracy scores 200 examples and enforces the recorded gate.
 `Qwen3.5-35B-TP2-Base` also fails when its server log does not show the FlyDSL GDN decode or, after the full

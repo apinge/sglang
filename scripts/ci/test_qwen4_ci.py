@@ -101,7 +101,7 @@ def test_5k_case_requires_5000_tokens_for_each_prompt(tmp_path):
     path = tmp_path / "performance.jsonl"
     path.write_text(json.dumps({"input_lens": [4999, 5001]}))
     with pytest.raises(ValueError, match="5000 input tokens per request"):
-        ci.validate_performance(path, 2, 500, input_tokens=5000)
+        ci.validate_performance(path, 2, 100, input_tokens=5000)
 
 
 def test_fresh_results_required_and_unknown_cases_rejected(tmp_path):
@@ -526,6 +526,7 @@ def test_qwen35_pure_text_workload(
             assert int(env.get("MAX_CONCURRENCY", 1)) == concurrency
             if case_id == "Qwen3.5-35B-TP2-Base-5K":
                 assert env["INPUT_TOKENS"] == "5000"
+                assert env["OUTPUT_TOKENS"] == "100"
                 assert script_args == ("--tokenize-prompt",)
                 assert env.get("WARMUP_REQUESTS") == ("1" if smoke else None)
                 assert env.get("NUM_PROMPTS") == ("2" if smoke else None)
@@ -535,7 +536,7 @@ def test_qwen35_pure_text_workload(
                 completed=prompts,
                 input_lens=[int(env.get("INPUT_TOKENS", 8000))] * prompts,
                 errors=[""] * prompts,
-                output_lens=[500] * prompts,
+                output_lens=[int(env.get("OUTPUT_TOKENS", 500))] * prompts,
                 mean_ttft_ms=100,
                 mean_tpot_ms=2,
                 output_throughput=100,

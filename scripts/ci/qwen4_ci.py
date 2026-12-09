@@ -815,7 +815,7 @@ def run_case(case, args, directory, row):
             ):
                 phase_env = dict(env, MAX_CONCURRENCY="8", NUM_PROMPTS="256")
             elif phase == "performance" and name == "Qwen3.5-35B-TP2-Base-5K":
-                phase_env = dict(env, INPUT_TOKENS="5000")
+                phase_env = dict(env, INPUT_TOKENS="5000", OUTPUT_TOKENS="100")
                 script_args = ("--tokenize-prompt",)
             try:
                 run_phase(script, directory, phase_env, server, timeout, *script_args)
@@ -855,7 +855,7 @@ def run_case(case, args, directory, row):
                     row[phase] = validate_performance(
                         directory / "performance.jsonl",
                         int(phase_env.get("NUM_PROMPTS", 128)),
-                        output_tokens,
+                        int(phase_env.get("OUTPUT_TOKENS", output_tokens)),
                         speculative=mode != "base",
                         input_tokens=int(input_tokens) if input_tokens else None,
                     )
