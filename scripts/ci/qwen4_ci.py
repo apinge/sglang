@@ -784,13 +784,14 @@ def run_case(case, args, directory, row):
                     )
                 )
                 if name == "Qwen3.5-35B-TP2-Base":
-                    phases.append(("prefill_5k", "run_qwen35_5k_prefill.sh", 3600))
+                    phases.append(("prefill_5k", "run_qwen35_pure_text_bench.sh", 3600))
             phases.append(("accuracy", "run_gsm8k.sh", 7200))
         # Reuse the same model process, after the existing text workloads.
         phases.append(("multimodal", "run_multimodal_test.sh", 240))
         for phase, script, timeout in phases:
             if phase == "multimodal":
                 row[phase] = {"status": "failed"}
+            phase_dir = directory
             phase_env = env
             if (
                 phase == "performance"
@@ -798,14 +799,27 @@ def run_case(case, args, directory, row):
                 and not args.smoke
             ):
                 phase_env = dict(env, MAX_CONCURRENCY="8", NUM_PROMPTS="256")
+            elif phase == "prefill_5k":
+                phase_dir = directory / phase
+                phase_dir.mkdir()
+                phase_env = dict(
+                    env,
+                    INPUT_TOKENS="5000",
+                    # These ShareGPT prompts retain their length after server tokenization.
+                    BENCH_SEED="9",
+                    MAX_CONCURRENCY="1",
+                    NUM_PROMPTS="2" if args.smoke else "8",
+                    WARMUP_REQUESTS="1",
+                    BENCH_OUTPUT_FILE=str(directory / "prefill_5k.jsonl"),
+                )
             try:
-                run_phase(script, directory, phase_env, server, timeout)
+                run_phase(script, phase_dir, phase_env, server, timeout)
                 if phase == "accuracy":
                     row[phase] = validate_accuracy(directory / "gsm8k.json", args.smoke)
                     check_accuracy_gate(row[phase]["score"], baseline, args.smoke)
                 elif phase == "prefill_5k":
-                    path = directory / "prefill_5k.jsonl"
-                    prompts = int(env.get("NUM_PROMPTS", 8))
+                    path = Path(phase_env["BENCH_OUTPUT_FILE"])
+                    prompts = int(phase_env["NUM_PROMPTS"])
                     if json.loads(path.read_text())["input_lens"] != [5000] * prompts:
                         raise ValueError("Expected 5000 input tokens per request")
                     row[phase] = validate_performance(path, prompts, output_tokens)

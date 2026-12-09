@@ -513,26 +513,27 @@ def test_qwen35_pure_text_workload(
 
     def run_phase(script, directory, env, server, timeout):
         if script == "run_qwen35_pure_text_bench.sh":
-            assert int(env.get("NUM_PROMPTS", 128)) == prompts
-            assert int(env.get("MAX_CONCURRENCY", 1)) == concurrency
+            count = int(env.get("NUM_PROMPTS", 128))
+            if directory.name == "prefill_5k":
+                assert count == (2 if smoke else 8)
+                assert env["INPUT_TOKENS"] == "5000"
+                assert env["BENCH_SEED"] == "9"
+                assert env["MAX_CONCURRENCY"] == "1"
+            else:
+                assert count == prompts
+                assert int(env.get("MAX_CONCURRENCY", 1)) == concurrency
             result = dict(
-                completed=prompts,
-                errors=[""] * prompts,
-                output_lens=[500] * prompts,
+                completed=count,
+                errors=[""] * count,
+                input_lens=[int(env.get("INPUT_TOKENS", 8000))] * count,
+                output_lens=[500] * count,
                 mean_ttft_ms=100,
                 mean_tpot_ms=2,
                 output_throughput=100,
                 request_throughput=1,
             )
-            (directory / "performance.jsonl").write_text(json.dumps(result) + "\n")
-        elif script == "run_qwen35_5k_prefill.sh":
-            count = 2 if smoke else 8
-            result = json.loads((directory / "performance.jsonl").read_text())
-            result.update(
-                completed=count, errors=[""] * count, output_lens=[500] * count
-            )
-            result["input_lens"] = [5000] * count
-            (directory / "prefill_5k.jsonl").write_text(json.dumps(result))
+            with open(env["BENCH_OUTPUT_FILE"], "w") as stream:
+                json.dump(result, stream)
         elif script == "run_gsm8k.sh":
             accuracy_result(directory, score=1, examples=2 if smoke else 200)
         elif script == "run_multimodal_test.sh":
