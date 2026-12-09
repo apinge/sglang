@@ -35,6 +35,14 @@ export SGLANG_LOG_QSA_INDEXER_BACKEND=1
 MODEL_PATH="${MODEL_PATH:-/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16}"
 TP_SIZE="${TP_SIZE:-2}"
 MTP="${MTP:-1}"
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+LOG_FILE="${LOG_FILE:-${SCRIPT_DIR}/logs/qwen4_35b_a3b_fp8_mi308x_tp${TP_SIZE}_mtp${MTP}_$(date -u +%Y%m%dT%H%M%SZ).log}"
+mkdir -p "$(dirname -- "${LOG_FILE}")"
+# Capture validation and server output while preserving the server's exit status.
+exec > >(tee "${LOG_FILE}") 2>&1
+printf 'Logging to: %s\n' "${LOG_FILE}"
+
 [[ "$TP_SIZE" == 1 || "$TP_SIZE" == 2 || "$TP_SIZE" == 4 ]] || { echo 'TP_SIZE must be 1, 2 or 4' >&2; exit 2; }
 [[ "$MTP" == 0 || "$MTP" == 1 ]] || { echo 'MTP must be 0 or 1' >&2; exit 2; }
 #   --max-total-tokens "${MAX_TOTAL_TOKENS:-65536}"
