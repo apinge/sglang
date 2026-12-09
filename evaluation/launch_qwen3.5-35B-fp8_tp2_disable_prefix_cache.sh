@@ -44,7 +44,7 @@ model="${MODEL_PATH:-/models/Qwen3.5-35B-A3B-PTPC-FP8/}"
 cache_args=(--disable-radix-cache)
 if [[ "${ENABLE_RADIX_CACHE:-0}" == 1 ]]; then
   # Donate the exact end-of-prefill state, including non-64-aligned prefixes.
-  cache_args=(--mamba-radix-cache-strategy no_buffer --page-size 1 --disable-overlap-schedule)
+  cache_args=(--mamba-radix-cache-strategy no_buffer --page-size 1 --disable-overlap-schedule --enable-metrics)
 fi
 
 "${SERVER_PYTHON:-python3}" -m sglang.launch_server \

@@ -97,23 +97,41 @@ def test_unlimited_benchmark_metadata_does_not_break_summary_json(tmp_path):
     assert metrics["output_throughput"] == 100 and "request_rate" not in metrics
 
 
-def test_12k_case_checks_each_input_and_cache_hit(tmp_path):
-    path = tmp_path / "performance.jsonl"
-    path.write_text(json.dumps({"input_lens": [11999, 12001]}))
-    with pytest.raises(ValueError, match="12000 input tokens per request"):
-        ci.validate_performance(path, 2, 100, input_tokens=12000)
-    path.write_text(
-        json.dumps({"input_lens": [12000, 12000], "cached_tokens": [5039, 5041]})
+def one_batch_record():
+    return dict(
+        batch_size=1,
+        input_len=12000,
+        output_len=100,
+        total_output_tokens=100,
+        cache_hit_rate=0.42,
+        latency=1.0,
+        last_ttft=0.1,
     )
-    with pytest.raises(ValueError, match="5040 cached tokens per request"):
-        ci.validate_performance(path, 2, 100, input_tokens=12000, cached_tokens=5040)
 
 
-def test_cached_benchmark_primes_each_prefix_before_timing(tmp_path):
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("input_len", 11999),
+        ("total_output_tokens", 99),
+        ("cache_hit_rate", 0.4199),
+        ("cache_hit_rate", 0.4201),
+        ("cache_hit_rate", None),
+        ("batch_size", 2),
+    ],
+)
+def test_c1_case_checks_each_native_record(tmp_path, field, value):
+    path = tmp_path / "performance.jsonl"
+    good = one_batch_record()
+    path.write_text(json.dumps(good) + "\n" + json.dumps({**good, field: value}))
+    with pytest.raises(ValueError, match="Request 2"):
+        ci.validate_one_batch_performance(path, 2, 12000, 100, 0.42)
+
+
+def test_c1_benchmark_uses_native_cache_hit_rate(tmp_path):
     python = tmp_path / "python3"
     python.write_text(
-        f"#!{sys.executable}\nimport json, os, sys\n"
-        'print(json.dumps([sys.argv[1:], os.getenv("SGLANG_IS_IN_CI")]))\n'
+        f"#!{sys.executable}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n"
     )
     python.chmod(0o755)
     result = subprocess.run(
@@ -122,8 +140,7 @@ def test_cached_benchmark_primes_each_prefix_before_timing(tmp_path):
             PATH=f"{tmp_path}:{os.environ['PATH']}",
             INPUT_TOKENS="12000",
             OUTPUT_TOKENS="100",
-            CACHED_PREFIX_TOKENS="5040",
-            SGLANG_IS_IN_CI="true",
+            CACHE_HIT_RATE="0.42",
             BENCH_LOG_FILE=os.devnull,
         ),
         cwd=tmp_path,
@@ -132,19 +149,19 @@ def test_cached_benchmark_primes_each_prefix_before_timing(tmp_path):
         check=True,
     )
     calls = [
-        json.loads(line) for line in result.stdout.splitlines() if line.startswith("[[")
+        json.loads(line) for line in result.stdout.splitlines() if line.startswith("[")
     ]
-    flags = ("--random-input-len", "--random-output-len", "--num-prompts")
-    assert [
-        tuple(int(argv[argv.index(flag) + 1]) for flag in flags) for argv, _ in calls
-    ] == [(12000, 32, 10), (5040, 1, 128), (12000, 100, 128)]
-    for argv, _ in calls:
-        assert "--tokenize-prompt" in argv
-        assert argv[argv.index("--max-concurrency") + 1] == "1"
-        assert argv[argv.index("--warmup-requests") + 1] == "0"
-    assert ["--flush-cache" in argv for argv, _ in calls] == [True, True, False]
-    measured, ci_env = calls[-1]
-    assert "--cache-report" in measured and ci_env == "false"
+    assert len(calls) == 2
+    for args, count, output in zip(calls, [10, 128], ["32", "100"]):
+        assert args[:2] == ["-m", "sglang.benchmark.one_batch_server"]
+        assert (
+            args[args.index("--batch-size") + 1 : args.index("--input-len")]
+            == ["1"] * count
+        )
+        assert args[args.index("--input-len") + 1] == "12000"
+        assert args[args.index("--output-len") + 1] == output
+        assert args[args.index("--cache-hit-rate") + 1] == "0.42"
+        assert "--skip-warmup" in args
 
 
 def test_fresh_results_required_and_unknown_cases_rejected(tmp_path):
@@ -536,8 +553,8 @@ def test_case_runs_multimodal_after_text_phases_and_gates_failure(
     [
         ("Qwen3.5-35B-TP2-Base", False, 256, 8),
         ("Qwen3.5-35B-TP2-Base", True, 2, 1),
-        ("Qwen3.5-35B-TP2-Base-12K", False, 128, 1),
-        ("Qwen3.5-35B-TP2-Base-12K", True, 2, 1),
+        ("Qwen3.5-35B-TP2-c1", False, 128, 1),
+        ("Qwen3.5-35B-TP2-c1", True, 2, 1),
         ("Qwen3.5-397B-TP8-Base", False, 128, 1),
     ],
 )
@@ -567,16 +584,18 @@ def test_qwen35_pure_text_workload(
         if script == "run_qwen35_pure_text_bench.sh":
             assert int(env.get("NUM_PROMPTS", 128)) == prompts
             assert int(env.get("MAX_CONCURRENCY", 1)) == concurrency
-            if case_id == "Qwen3.5-35B-TP2-Base-12K":
+            if case_id == "Qwen3.5-35B-TP2-c1":
                 assert env["INPUT_TOKENS"] == "12000"
-                assert env["CACHED_PREFIX_TOKENS"] == "5040"
+                assert env["CACHE_HIT_RATE"] == "0.42"
                 assert env["OUTPUT_TOKENS"] == "100"
                 assert env.get("WARMUP_REQUESTS") == ("1" if smoke else None)
                 assert env.get("NUM_PROMPTS") == ("2" if smoke else None)
+                (directory / "performance.jsonl").write_text(
+                    (json.dumps(one_batch_record()) + "\n") * prompts
+                )
+                return
             result = dict(
                 completed=prompts,
-                input_lens=[int(env.get("INPUT_TOKENS", 8000))] * prompts,
-                cached_tokens=[int(env.get("CACHED_PREFIX_TOKENS", 0))] * prompts,
                 errors=[""] * prompts,
                 output_lens=[int(env.get("OUTPUT_TOKENS", 500))] * prompts,
                 mean_ttft_ms=100,
@@ -598,7 +617,7 @@ def test_qwen35_pure_text_workload(
     ci.run_case(case, args, tmp_path, row)
     launch_env = json.loads((tmp_path / "launch.json").read_text())["env"]
     assert (launch_env.get("ENABLE_RADIX_CACHE") == "1") == (
-        case_id == "Qwen3.5-35B-TP2-Base-12K"
+        case_id == "Qwen3.5-35B-TP2-c1"
     )
     assert row["errors"] == []
     assert row["performance"]["completed"] == prompts
@@ -696,12 +715,12 @@ def test_daily_only_cases_run_on_schedule_or_when_selected():
     daily = ci.DAILY_ONLY_CASES
     assert daily <= set(ids)
     assert ci.matrix_cases(set(), "pull_request") == [i for i in ids if i not in daily]
-    assert "Qwen3.5-35B-TP2-Base-12K" in ci.matrix_cases(set(), "pull_request")
+    assert "Qwen3.5-35B-TP2-c1" in ci.matrix_cases(set(), "pull_request")
     assert ci.matrix_cases(set(), "schedule") == [
-        i for i in ids if i != "Qwen3.5-35B-TP2-Base-12K"
+        i for i in ids if i != "Qwen3.5-35B-TP2-c1"
     ]
     assert ci.matrix_cases(set(daily), "pull_request") == [i for i in ids if i in daily]
     with pytest.raises(ValueError, match="without --pressure"):
-        ci.matrix_cases({"Qwen3.5-35B-TP2-Base-12K"}, "schedule")
+        ci.matrix_cases({"Qwen3.5-35B-TP2-c1"}, "schedule")
     with pytest.raises(ValueError, match="Unknown cases"):
         ci.matrix_cases({"bogus"}, "schedule")

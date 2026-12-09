@@ -67,7 +67,7 @@ CASES = [
         0.970,
     ),
     (
-        "Qwen3.5-35B-TP2-Base-12K",
+        "Qwen3.5-35B-TP2-c1",
         "Qwen3.5-35B-A3B-PTPC-FP8",
         2,
         "base",
@@ -116,7 +116,7 @@ def matrix_cases(selected, event_name):
         raise ValueError(f"Unknown cases: {', '.join(sorted(unknown))}")
     if event_name == "schedule":
         # Daily pressure already exercises this launcher through the 8K base case.
-        excluded = {"Qwen3.5-35B-TP2-Base-12K"}
+        excluded = {"Qwen3.5-35B-TP2-c1"}
         if unsupported := selected & excluded:
             raise ValueError(f"Run {', '.join(sorted(unsupported))} without --pressure")
     else:
@@ -209,7 +209,7 @@ def http_json(url):
 
 
 def wait_ready(server, url, case, model_path, served_name, timeout):
-    radix_enabled = case[3] == "dflash" or case[0] == "Qwen3.5-35B-TP2-Base-12K"
+    radix_enabled = case[3] == "dflash" or case[0] == "Qwen3.5-35B-TP2-c1"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if server.poll() is not None:
@@ -370,25 +370,11 @@ def check_required_log_lines(path, name, performance_ran):
         raise ValueError("; ".join(missing) + " (see server.log)")
 
 
-def validate_performance(
-    path,
-    prompts,
-    output_tokens,
-    speculative=False,
-    input_tokens=None,
-    cached_tokens=None,
-):
+def validate_performance(path, prompts, output_tokens, speculative=False):
     lines = [line for line in Path(path).read_text().splitlines() if line.strip()]
     if len(lines) != 1:
         raise ValueError("Expected one fresh performance record")
     data = json.loads(lines[0])
-    if input_tokens is not None and data.get("input_lens") != [input_tokens] * prompts:
-        raise ValueError(f"Expected {input_tokens} input tokens per request")
-    if (
-        cached_tokens is not None
-        and data.get("cached_tokens") != [cached_tokens] * prompts
-    ):
-        raise ValueError(f"Expected {cached_tokens} cached tokens per request")
     if (
         data.get("completed") != prompts
         or data.get("errors") != [""] * prompts
@@ -422,6 +408,45 @@ def validate_performance(
             "accept_length",
         )
         if key in data
+    }
+
+
+def validate_one_batch_performance(
+    path, prompts, input_tokens, output_tokens, hit_rate
+):
+    records = [
+        json.loads(line) for line in path.read_text().splitlines() if line.strip()
+    ]
+    if len(records) != prompts:
+        raise ValueError(f"Expected {prompts} single-request benchmark records")
+    expected = {
+        "batch_size": 1,
+        "input_len": input_tokens,
+        "output_len": output_tokens,
+        "total_output_tokens": output_tokens,
+        "cache_hit_rate": hit_rate,
+    }
+    total_time = total_ttft = 0.0
+    for i, record in enumerate(records, 1):
+        for key, value in expected.items():
+            if record.get(key) != value:
+                raise ValueError(
+                    f"Request {i}: expected {key}={value}, got {record.get(key)}"
+                )
+        elapsed, ttft = record["latency"], record["last_ttft"]
+        if not (math.isfinite(elapsed) and 0 < ttft < elapsed):
+            raise ValueError(f"Invalid timing for request {i}")
+        total_time += elapsed
+        total_ttft += ttft
+    return {
+        "completed": prompts,
+        "mean_ttft_ms": 1000 * total_ttft / prompts,
+        "mean_tpot_ms": 1000
+        * (total_time - total_ttft)
+        / (prompts * (output_tokens - 1)),
+        "output_throughput": prompts * output_tokens / total_time,
+        "request_throughput": prompts / total_time,
+        "cache_hit_rate": hit_rate,
     }
 
 
@@ -743,7 +768,7 @@ def run_case(case, args, directory, row):
         or f"{os.environ.get('ROCM_PATH') or '/opt/rocm'}/lib/rocm_sysdeps/lib",
         LIBVA_DRIVER_NAME=os.environ.get("LIBVA_DRIVER_NAME") or "radeonsi",
     )
-    if name == "Qwen3.5-35B-TP2-Base-12K":
+    if name == "Qwen3.5-35B-TP2-c1":
         env["ENABLE_RADIX_CACHE"] = "1"
     if mode == "dflash":
         env["DRAFT_MODEL_PATH"] = str(
@@ -826,12 +851,12 @@ def run_case(case, args, directory, row):
                 and not args.smoke
             ):
                 phase_env = dict(env, MAX_CONCURRENCY="8", NUM_PROMPTS="256")
-            elif phase == "performance" and name == "Qwen3.5-35B-TP2-Base-12K":
+            elif phase == "performance" and name == "Qwen3.5-35B-TP2-c1":
                 phase_env = dict(
                     env,
                     INPUT_TOKENS="12000",
                     OUTPUT_TOKENS="100",
-                    CACHED_PREFIX_TOKENS="5040",
+                    CACHE_HIT_RATE="0.42",
                 )
             try:
                 run_phase(script, directory, phase_env, server, timeout)
@@ -866,16 +891,20 @@ def run_case(case, args, directory, row):
                         raise ValueError(
                             f"Incomplete concurrency pressure run: completed levels {completed}"
                         )
+                elif phase_env.get("CACHE_HIT_RATE"):
+                    row[phase] = validate_one_batch_performance(
+                        directory / "performance.jsonl",
+                        int(phase_env.get("NUM_PROMPTS", 128)),
+                        int(phase_env["INPUT_TOKENS"]),
+                        int(phase_env["OUTPUT_TOKENS"]),
+                        float(phase_env["CACHE_HIT_RATE"]),
+                    )
                 else:
-                    input_tokens = phase_env.get("INPUT_TOKENS")
-                    cached_tokens = phase_env.get("CACHED_PREFIX_TOKENS")
                     row[phase] = validate_performance(
                         directory / "performance.jsonl",
                         int(phase_env.get("NUM_PROMPTS", 128)),
-                        int(phase_env.get("OUTPUT_TOKENS", output_tokens)),
+                        output_tokens,
                         speculative=mode != "base",
-                        input_tokens=int(input_tokens) if input_tokens else None,
-                        cached_tokens=int(cached_tokens) if cached_tokens else None,
                     )
             except Exception as exc:
                 row["errors"].append(f"{phase}: {exc}")
