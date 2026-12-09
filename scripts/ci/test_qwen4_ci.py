@@ -525,7 +525,9 @@ def test_qwen35_pure_text_workload(
             assert int(env.get("NUM_PROMPTS", 128)) == prompts
             assert int(env.get("MAX_CONCURRENCY", 1)) == concurrency
             if case_id == "Qwen3.5-35B-TP2-Base-5K":
-                assert env["INPUT_TOKENS"] == "5000" and env["BENCH_SEED"] == "9"
+                assert env["INPUT_TOKENS"] == "5000"
+                assert env["BENCH_SEED"] == "9"
+                assert env["WARMUP_REQUESTS"] == "1"
             result = dict(
                 completed=prompts,
                 input_lens=[int(env.get("INPUT_TOKENS", 8000))] * prompts,
@@ -649,5 +651,7 @@ def test_daily_only_cases_run_on_schedule_or_when_selected():
         i for i in ids if i != "Qwen3.5-35B-TP2-Base-5K"
     ]
     assert ci.matrix_cases(set(daily), "pull_request") == [i for i in ids if i in daily]
+    with pytest.raises(ValueError, match="without --pressure"):
+        ci.matrix_cases({"Qwen3.5-35B-TP2-Base-5K"}, "schedule")
     with pytest.raises(ValueError, match="Unknown cases"):
         ci.matrix_cases({"bogus"}, "schedule")

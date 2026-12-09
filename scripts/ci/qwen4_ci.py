@@ -111,17 +111,19 @@ MULTIMODAL_CASES = {case[0] for case in CASES if case[3] != "rfork"}
 def matrix_cases(selected, event_name):
     """Case IDs for the Actions matrix, in CASES order."""
     ids = [case[0] for case in CASES]
-    if event_name == "schedule":
-        # Daily pressure already exercises this launcher through the 8K base case.
-        ids.remove("Qwen3.5-35B-TP2-Base-5K")
     unknown = selected - set(ids)
     if unknown:
         raise ValueError(f"Unknown cases: {', '.join(sorted(unknown))}")
+    if event_name == "schedule":
+        # Daily pressure already exercises this launcher through the 8K base case.
+        excluded = {"Qwen3.5-35B-TP2-Base-5K"}
+        if unsupported := selected & excluded:
+            raise ValueError(f"Run {', '.join(sorted(unsupported))} without --pressure")
+    else:
+        excluded = DAILY_ONLY_CASES
     if selected:
         return [name for name in ids if name in selected]
-    return [
-        name for name in ids if event_name == "schedule" or name not in DAILY_ONLY_CASES
-    ]
+    return [name for name in ids if name not in excluded]
 
 
 def write_json(path, value):
@@ -817,8 +819,7 @@ def run_case(case, args, directory, row):
                     env,
                     INPUT_TOKENS="5000",
                     BENCH_SEED="9",
-                    MAX_CONCURRENCY="1",
-                    NUM_PROMPTS="2" if args.smoke else "8",
+                    NUM_PROMPTS=env.get("NUM_PROMPTS", "8"),
                     WARMUP_REQUESTS="1",
                 )
             try:
@@ -855,14 +856,13 @@ def run_case(case, args, directory, row):
                             f"Incomplete concurrency pressure run: completed levels {completed}"
                         )
                 else:
+                    input_tokens = phase_env.get("INPUT_TOKENS")
                     row[phase] = validate_performance(
                         directory / "performance.jsonl",
                         int(phase_env.get("NUM_PROMPTS", 128)),
                         output_tokens,
                         speculative=mode != "base",
-                        input_tokens=5000
-                        if name == "Qwen3.5-35B-TP2-Base-5K"
-                        else None,
+                        input_tokens=int(input_tokens) if input_tokens else None,
                     )
             except Exception as exc:
                 row["errors"].append(f"{phase}: {exc}")
