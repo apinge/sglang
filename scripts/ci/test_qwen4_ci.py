@@ -493,7 +493,7 @@ def test_case_runs_multimodal_after_text_phases_and_gates_failure(
     [
         ("Qwen3.5-35B-TP2-Base", False, 256, 8),
         ("Qwen3.5-35B-TP2-Base", True, 2, 1),
-        ("Qwen3.5-35B-TP2-Base-5K", False, 8, 1),
+        ("Qwen3.5-35B-TP2-Base-5K", False, 128, 1),
         ("Qwen3.5-35B-TP2-Base-5K", True, 2, 1),
         ("Qwen3.5-397B-TP8-Base", False, 128, 1),
     ],
@@ -520,14 +520,17 @@ def test_qwen35_pure_text_workload(
     monkeypatch.setattr(ci, "wait_ready", lambda *args: {})
     monkeypatch.setattr(ci, "check_rocjpeg_log", lambda *args: None)
 
-    def run_phase(script, directory, env, server, timeout):
+    def run_phase(script, directory, env, server, timeout, *script_args):
         if script == "run_qwen35_pure_text_bench.sh":
             assert int(env.get("NUM_PROMPTS", 128)) == prompts
             assert int(env.get("MAX_CONCURRENCY", 1)) == concurrency
             if case_id == "Qwen3.5-35B-TP2-Base-5K":
                 assert env["INPUT_TOKENS"] == "5000"
-                assert env["BENCH_SEED"] == "9"
-                assert env["WARMUP_REQUESTS"] == "1"
+                assert script_args == ("--tokenize-prompt",)
+                assert env.get("WARMUP_REQUESTS") == ("1" if smoke else None)
+                assert env.get("NUM_PROMPTS") == ("2" if smoke else None)
+            else:
+                assert not script_args
             result = dict(
                 completed=prompts,
                 input_lens=[int(env.get("INPUT_TOKENS", 8000))] * prompts,

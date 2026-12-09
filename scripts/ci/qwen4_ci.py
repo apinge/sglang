@@ -446,12 +446,12 @@ def check_server_log(path):
         )
 
 
-def run_phase(script, directory, env, server, timeout):
+def run_phase(script, directory, env, server, timeout, *script_args):
     script = Path(script)
     log = directory / (script.name + ".log")
     print(f"Running {script}; log: {log}", flush=True)
     with managed_process(
-        ["bash", str(EVALUATION / script)],
+        ["bash", str(EVALUATION / script), *script_args],
         log,
         env,
         directory,
@@ -807,6 +807,7 @@ def run_case(case, args, directory, row):
             if phase == "multimodal":
                 row[phase] = {"status": "failed"}
             phase_env = env
+            script_args = ()
             if (
                 phase == "performance"
                 and name == "Qwen3.5-35B-TP2-Base"
@@ -814,16 +815,10 @@ def run_case(case, args, directory, row):
             ):
                 phase_env = dict(env, MAX_CONCURRENCY="8", NUM_PROMPTS="256")
             elif phase == "performance" and name == "Qwen3.5-35B-TP2-Base-5K":
-                # These ShareGPT prompts remain exactly 5000 tokens after server tokenization.
-                phase_env = dict(
-                    env,
-                    INPUT_TOKENS="5000",
-                    BENCH_SEED="9",
-                    NUM_PROMPTS=env.get("NUM_PROMPTS", "8"),
-                    WARMUP_REQUESTS="1",
-                )
+                phase_env = dict(env, INPUT_TOKENS="5000")
+                script_args = ("--tokenize-prompt",)
             try:
-                run_phase(script, directory, phase_env, server, timeout)
+                run_phase(script, directory, phase_env, server, timeout, *script_args)
                 if phase == "accuracy":
                     row[phase] = validate_accuracy(directory / "gsm8k.json", args.smoke)
                     check_accuracy_gate(row[phase]["score"], baseline, args.smoke)

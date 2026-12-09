@@ -35,4 +35,4 @@ python3 -m sglang.bench_serving \
     --random-output-len "${output_tokens}" \
     --random-range-ratio 1.0 \
     --warmup-requests "${warmup_requests}" \
-    --max-concurrency "${max_concurrency}" 2>&1 | tee "${log_file}"
+    --max-concurrency "${max_concurrency}" "$@" 2>&1 | tee "${log_file}"
