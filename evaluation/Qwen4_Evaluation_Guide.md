@@ -336,20 +336,23 @@ python3 -m sglang.benchmark.serving \
 
 Use the `feat/qwen4-35b-a3b-mi308x-tp2` branch and run from `evaluation/`.
 The launchers enable EAGLE MTP 3/1/4 and 256K context, with SDMA disabled.
-Run one configuration at a time. TP2/TP4 use port `30804` and served model name `Qwen4-35B-A3B`;
-TP1 defaults to port `30000` and uses the model path as its served model name.
+Run one configuration at a time. The shared TP1/TP2/TP4 launcher uses port `30804` and served model name `Qwen4-35B-A3B`;
+the standalone TP1 launcher defaults to port `30000` and uses the model path as its served model name.
 
 ### Launch server
 
 ```bash
+# PTPC FP8: TP1 + MTP using the shared launch configuration
+TP_SIZE=1 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
+
 # PTPC FP8: TP2 + MTP (default)
-TP_SIZE=2 bash launch_qwen4_35b_a3b_fp8_mi308x_tp2_tp4.sh
+TP_SIZE=2 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
 
 # PTPC FP8: TP2 target-only
-TP_SIZE=2 MTP=0 bash launch_qwen4_35b_a3b_fp8_mi308x_tp2_tp4.sh
+TP_SIZE=2 MTP=0 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
 
 # PTPC FP8: TP4 + MTP
-TP_SIZE=4 bash launch_qwen4_35b_a3b_fp8_mi308x_tp2_tp4.sh
+TP_SIZE=4 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
 
 # PTPC FP8: standalone TP1 + MTP
 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1.sh
@@ -368,7 +371,7 @@ BENCH_SERVED_MODEL=Qwen4-35B-A3B BENCH_PORT=30804 \
 bash run_qwen38_pure_text_bench.sh
 ```
 
-For TP1, use `BENCH_PORT=30000` and
+For the standalone TP1 launcher, use `BENCH_PORT=30000` and
 `BENCH_SERVED_MODEL=/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16` in the benchmark and GSM8K commands.
 
 ### Run GSM8K

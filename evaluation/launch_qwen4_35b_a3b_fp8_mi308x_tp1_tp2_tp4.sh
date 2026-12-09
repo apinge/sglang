@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Qwen4-35B-A3B PTPC FP8, MI308X TP2/TP4; conventional TP collectives, no SDMA.
-# Example: TP_SIZE=4 MTP=1 bash evaluation/launch_qwen4_35b_a3b_fp8_mi308x_tp2_tp4.sh
+# Qwen4-35B-A3B PTPC FP8, MI308X TP1/TP2/TP4; conventional TP collectives, no SDMA.
+# Example: TP_SIZE=1 MTP=1 bash evaluation/launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
 set -euo pipefail
 # In Docker image that ships both pure SGLang and the ATOM sglang plugin,
 # By default, during the sglang server launch, ATOM sglang plugin will be loaded automatically.
@@ -15,8 +15,6 @@ export HIP_VISIBLE_DEVICES="${QWEN4_GPU_IDS:-4,5,6,7}"
 export CUDA_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES}"
 unset ROCR_VISIBLE_DEVICES
 export PYTHONPATH="/opt/sglang/python:/opt/aiter${PYTHONPATH:+:${PYTHONPATH}}"
-export SGLANG_PLUGINS=none
-unset SGLANG_EXTERNAL_MODEL_PACKAGE SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE
 export SGLANG_USE_AITER=1
 export SGLANG_DISABLE_CUDNN_CHECK=1
 export AITER_MOE_PADDING_SIZE=64
@@ -38,7 +36,7 @@ export SGLANG_LOG_QSA_INDEXER_BACKEND=1
 MODEL_PATH="${MODEL_PATH:-/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16}"
 TP_SIZE="${TP_SIZE:-2}"
 MTP="${MTP:-1}"
-[[ "$TP_SIZE" == 2 || "$TP_SIZE" == 4 ]] || { echo 'TP_SIZE must be 2 or 4' >&2; exit 2; }
+[[ "$TP_SIZE" == 1 || "$TP_SIZE" == 2 || "$TP_SIZE" == 4 ]] || { echo 'TP_SIZE must be 1, 2 or 4' >&2; exit 2; }
 [[ "$MTP" == 0 || "$MTP" == 1 ]] || { echo 'MTP must be 0 or 1' >&2; exit 2; }
 #   --max-total-tokens "${MAX_TOTAL_TOKENS:-65536}"
 command=(
