@@ -646,7 +646,7 @@ def test_daily_only_cases_run_on_schedule_or_when_selected():
     assert ci.matrix_cases(set(), "pull_request") == [i for i in ids if i not in daily]
     assert "Qwen3.5-35B-TP2-Base-5K" in ci.matrix_cases(set(), "pull_request")
     assert ci.matrix_cases(set(), "schedule") == [
-        i for i in ids if i != ci.QWEN35_5K_CASE
+        i for i in ids if i != "Qwen3.5-35B-TP2-Base-5K"
     ]
     assert ci.matrix_cases(set(daily), "pull_request") == [i for i in ids if i in daily]
     with pytest.raises(ValueError, match="Unknown cases"):

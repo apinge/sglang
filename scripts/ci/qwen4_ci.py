@@ -30,7 +30,6 @@ DATASETS = {
     "gsm8k/test.jsonl": "3730d312f6e3440559ace48831e51066acaca737f6eabec99bccb9e4b3c39d14",
     "ShareGPT_V3_unfiltered_cleaned_split.json": "35f0e213ce091ed9b9af2a1f0755e9d39f9ccec34ab281cd4ca60d70f6479ba4",
 }
-QWEN35_5K_CASE = "Qwen3.5-35B-TP2-Base-5K"
 # Default order: Qwen3.8 first, then Qwen3.5.
 # Case, model, TP, mode, launch script, 200-example GSM8K reference.
 # "rfork" runs a seed and an R-Fork instance in the same container: 2 x TP GPUs.
@@ -68,7 +67,7 @@ CASES = [
         0.970,
     ),
     (
-        QWEN35_5K_CASE,
+        "Qwen3.5-35B-TP2-Base-5K",
         "Qwen3.5-35B-A3B-PTPC-FP8",
         2,
         "base",
@@ -114,7 +113,7 @@ def matrix_cases(selected, event_name):
     ids = [case[0] for case in CASES]
     if event_name == "schedule":
         # Daily pressure already exercises this launcher through the 8K base case.
-        ids.remove(QWEN35_5K_CASE)
+        ids.remove("Qwen3.5-35B-TP2-Base-5K")
     unknown = selected - set(ids)
     if unknown:
         raise ValueError(f"Unknown cases: {', '.join(sorted(unknown))}")
@@ -812,7 +811,7 @@ def run_case(case, args, directory, row):
                 and not args.smoke
             ):
                 phase_env = dict(env, MAX_CONCURRENCY="8", NUM_PROMPTS="256")
-            elif phase == "performance" and name == QWEN35_5K_CASE:
+            elif phase == "performance" and name == "Qwen3.5-35B-TP2-Base-5K":
                 # These ShareGPT prompts remain exactly 5000 tokens after server tokenization.
                 phase_env = dict(
                     env,
@@ -861,7 +860,9 @@ def run_case(case, args, directory, row):
                         int(phase_env.get("NUM_PROMPTS", 128)),
                         output_tokens,
                         speculative=mode != "base",
-                        input_tokens=5000 if name == QWEN35_5K_CASE else None,
+                        input_tokens=5000
+                        if name == "Qwen3.5-35B-TP2-Base-5K"
+                        else None,
                     )
             except Exception as exc:
                 row["errors"].append(f"{phase}: {exc}")
