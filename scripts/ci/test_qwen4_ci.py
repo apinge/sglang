@@ -32,7 +32,7 @@ def accuracy_result(tmp_path, score=0.97, examples=200):
 
 @pytest.mark.parametrize(
     "case,minimum_count",
-    zip(ci.CASES, (191, 192, 191, 189, 189, 193, 192)),
+    zip(ci.CASES, (191, 192, 191, 189, 189, 189, 193, 192)),
     ids=[case[0] for case in ci.CASES],
 )
 def test_accuracy_gate_preserves_each_baseline_and_rejects_the_next_lower_count(
@@ -95,6 +95,13 @@ def test_unlimited_benchmark_metadata_does_not_break_summary_json(tmp_path):
     metrics = ci.validate_performance(path, 2, 500, speculative=True)
     ci.write_json(tmp_path / "summary.json", metrics)
     assert metrics["output_throughput"] == 100 and "request_rate" not in metrics
+
+
+def test_5k_case_requires_5000_tokens_for_each_prompt(tmp_path):
+    path = tmp_path / "performance.jsonl"
+    path.write_text(json.dumps({"input_lens": [4999, 5001]}))
+    with pytest.raises(ValueError, match="5000 input tokens per request"):
+        ci.validate_performance(path, 2, 500, input_tokens=5000)
 
 
 def test_fresh_results_required_and_unknown_cases_rejected(tmp_path):
@@ -486,6 +493,8 @@ def test_case_runs_multimodal_after_text_phases_and_gates_failure(
     [
         ("Qwen3.5-35B-TP2-Base", False, 256, 8),
         ("Qwen3.5-35B-TP2-Base", True, 2, 1),
+        ("Qwen3.5-35B-TP2-Base-5K", False, 8, 1),
+        ("Qwen3.5-35B-TP2-Base-5K", True, 2, 1),
         ("Qwen3.5-397B-TP8-Base", False, 128, 1),
     ],
 )
@@ -513,27 +522,21 @@ def test_qwen35_pure_text_workload(
 
     def run_phase(script, directory, env, server, timeout):
         if script == "run_qwen35_pure_text_bench.sh":
-            count = int(env.get("NUM_PROMPTS", 128))
-            if directory.name == "prefill_5k":
-                assert count == (2 if smoke else 8)
-                assert env["INPUT_TOKENS"] == "5000"
-                assert env["BENCH_SEED"] == "9"
-                assert env["MAX_CONCURRENCY"] == "1"
-            else:
-                assert count == prompts
-                assert int(env.get("MAX_CONCURRENCY", 1)) == concurrency
+            assert int(env.get("NUM_PROMPTS", 128)) == prompts
+            assert int(env.get("MAX_CONCURRENCY", 1)) == concurrency
+            if case_id == "Qwen3.5-35B-TP2-Base-5K":
+                assert env["INPUT_TOKENS"] == "5000" and env["BENCH_SEED"] == "9"
             result = dict(
-                completed=count,
-                errors=[""] * count,
-                input_lens=[int(env.get("INPUT_TOKENS", 8000))] * count,
-                output_lens=[500] * count,
+                completed=prompts,
+                input_lens=[int(env.get("INPUT_TOKENS", 8000))] * prompts,
+                errors=[""] * prompts,
+                output_lens=[500] * prompts,
                 mean_ttft_ms=100,
                 mean_tpot_ms=2,
                 output_throughput=100,
                 request_throughput=1,
             )
-            with open(env["BENCH_OUTPUT_FILE"], "w") as stream:
-                json.dump(result, stream)
+            (directory / "performance.jsonl").write_text(json.dumps(result) + "\n")
         elif script == "run_gsm8k.sh":
             accuracy_result(directory, score=1, examples=2 if smoke else 200)
         elif script == "run_multimodal_test.sh":
@@ -547,7 +550,6 @@ def test_qwen35_pure_text_workload(
     ci.run_case(case, args, tmp_path, row)
     assert row["errors"] == []
     assert row["performance"]["completed"] == prompts
-    assert ("prefill_5k" in row) == (case_id == "Qwen3.5-35B-TP2-Base")
 
 
 QWEN35_TP2_OPTIMIZED_LOG = (
@@ -642,7 +644,10 @@ def test_daily_only_cases_run_on_schedule_or_when_selected():
     daily = ci.DAILY_ONLY_CASES
     assert daily <= set(ids)
     assert ci.matrix_cases(set(), "pull_request") == [i for i in ids if i not in daily]
-    assert ci.matrix_cases(set(), "schedule") == ids
+    assert "Qwen3.5-35B-TP2-Base-5K" in ci.matrix_cases(set(), "pull_request")
+    assert ci.matrix_cases(set(), "schedule") == [
+        i for i in ids if i != ci.QWEN35_5K_CASE
+    ]
     assert ci.matrix_cases(set(daily), "pull_request") == [i for i in ids if i in daily]
     with pytest.raises(ValueError, match="Unknown cases"):
         ci.matrix_cases({"bogus"}, "schedule")

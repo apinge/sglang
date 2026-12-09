@@ -30,6 +30,7 @@ DATASETS = {
     "gsm8k/test.jsonl": "3730d312f6e3440559ace48831e51066acaca737f6eabec99bccb9e4b3c39d14",
     "ShareGPT_V3_unfiltered_cleaned_split.json": "35f0e213ce091ed9b9af2a1f0755e9d39f9ccec34ab281cd4ca60d70f6479ba4",
 }
+QWEN35_5K_CASE = "Qwen3.5-35B-TP2-Base-5K"
 # Default order: Qwen3.8 first, then Qwen3.5.
 # Case, model, TP, mode, launch script, 200-example GSM8K reference.
 # "rfork" runs a seed and an R-Fork instance in the same container: 2 x TP GPUs.
@@ -60,6 +61,14 @@ CASES = [
     ),
     (
         "Qwen3.5-35B-TP2-Base",
+        "Qwen3.5-35B-A3B-PTPC-FP8",
+        2,
+        "base",
+        "launch_qwen3.5-35B-fp8_tp2_disable_prefix_cache.sh",
+        0.970,
+    ),
+    (
+        QWEN35_5K_CASE,
         "Qwen3.5-35B-A3B-PTPC-FP8",
         2,
         "base",
@@ -103,6 +112,9 @@ MULTIMODAL_CASES = {case[0] for case in CASES if case[3] != "rfork"}
 def matrix_cases(selected, event_name):
     """Case IDs for the Actions matrix, in CASES order."""
     ids = [case[0] for case in CASES]
+    if event_name == "schedule":
+        # Daily pressure already exercises this launcher through the 8K base case.
+        ids.remove(QWEN35_5K_CASE)
     unknown = selected - set(ids)
     if unknown:
         raise ValueError(f"Unknown cases: {', '.join(sorted(unknown))}")
@@ -356,11 +368,15 @@ def check_required_log_lines(path, name, performance_ran):
         raise ValueError("; ".join(missing) + " (see server.log)")
 
 
-def validate_performance(path, prompts, output_tokens, speculative=False):
+def validate_performance(
+    path, prompts, output_tokens, speculative=False, input_tokens=None
+):
     lines = [line for line in Path(path).read_text().splitlines() if line.strip()]
     if len(lines) != 1:
         raise ValueError("Expected one fresh performance record")
     data = json.loads(lines[0])
+    if input_tokens is not None and data.get("input_lens") != [input_tokens] * prompts:
+        raise ValueError(f"Expected {input_tokens} input tokens per request")
     if (
         data.get("completed") != prompts
         or data.get("errors") != [""] * prompts
@@ -783,15 +799,12 @@ def run_case(case, args, directory, row):
                         3600,
                     )
                 )
-                if name == "Qwen3.5-35B-TP2-Base":
-                    phases.append(("prefill_5k", "run_qwen35_pure_text_bench.sh", 3600))
             phases.append(("accuracy", "run_gsm8k.sh", 7200))
         # Reuse the same model process, after the existing text workloads.
         phases.append(("multimodal", "run_multimodal_test.sh", 240))
         for phase, script, timeout in phases:
             if phase == "multimodal":
                 row[phase] = {"status": "failed"}
-            phase_dir = directory
             phase_env = env
             if (
                 phase == "performance"
@@ -799,30 +812,21 @@ def run_case(case, args, directory, row):
                 and not args.smoke
             ):
                 phase_env = dict(env, MAX_CONCURRENCY="8", NUM_PROMPTS="256")
-            elif phase == "prefill_5k":
-                phase_dir = directory / phase
-                phase_dir.mkdir()
+            elif phase == "performance" and name == QWEN35_5K_CASE:
+                # These ShareGPT prompts remain exactly 5000 tokens after server tokenization.
                 phase_env = dict(
                     env,
                     INPUT_TOKENS="5000",
-                    # These ShareGPT prompts retain their length after server tokenization.
                     BENCH_SEED="9",
                     MAX_CONCURRENCY="1",
                     NUM_PROMPTS="2" if args.smoke else "8",
                     WARMUP_REQUESTS="1",
-                    BENCH_OUTPUT_FILE=str(directory / "prefill_5k.jsonl"),
                 )
             try:
-                run_phase(script, phase_dir, phase_env, server, timeout)
+                run_phase(script, directory, phase_env, server, timeout)
                 if phase == "accuracy":
                     row[phase] = validate_accuracy(directory / "gsm8k.json", args.smoke)
                     check_accuracy_gate(row[phase]["score"], baseline, args.smoke)
-                elif phase == "prefill_5k":
-                    path = Path(phase_env["BENCH_OUTPUT_FILE"])
-                    prompts = int(phase_env["NUM_PROMPTS"])
-                    if json.loads(path.read_text())["input_lens"] != [5000] * prompts:
-                        raise ValueError("Expected 5000 input tokens per request")
-                    row[phase] = validate_performance(path, prompts, output_tokens)
                 elif phase == "multimodal":
                     row[phase] = validate_multimodal(
                         directory / "multimodal.json", served_name
@@ -857,6 +861,7 @@ def run_case(case, args, directory, row):
                         int(phase_env.get("NUM_PROMPTS", 128)),
                         output_tokens,
                         speculative=mode != "base",
+                        input_tokens=5000 if name == QWEN35_5K_CASE else None,
                     )
             except Exception as exc:
                 row["errors"].append(f"{phase}: {exc}")
@@ -942,8 +947,6 @@ def summary(output, rows, args, errors):
                 + f" | {multimodal_status(row)} |\n"
             )
     for row in rows:
-        if prefill := row.get("prefill_5k"):
-            text += f"\n{row['case']} 5K prefill mean TTFT: {prefill['mean_ttft_ms']:.3f} ms.\n"
         rfork = row.get("rfork")
         if rfork:
             text += (
@@ -1072,6 +1075,8 @@ def summarize_ci():
 def run(args):
     pressure = getattr(args, "pressure", False)
     selected = {name.strip() for name in args.case.split(",") if name.strip()}
+    if pressure:
+        selected = set(matrix_cases(selected, "schedule"))
     unknown = selected - {case[0] for case in CASES}
     if unknown:
         raise ValueError(f"Unknown cases: {', '.join(sorted(unknown))}")
