@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Qwen3.8 Flash Next PTPC FP8, SGLang scheduler + ATOM model backend.
 # MI308X GPUs 0,1, pure TP2 (EP1), with BF16 MTP.
-# Launch: bash /app/launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh
+# Launch: bash /opt/sglang/evaluation/launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh
 set -euo pipefail
 
 
