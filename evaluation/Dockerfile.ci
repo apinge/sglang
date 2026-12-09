@@ -1,7 +1,7 @@
 ARG BASE_IMAGE=rocm/ali-private:ubuntu22.04_rocm7.14.0_cp310_torch2.12.0_sglang_4d63dea_aiter_514c166_20261105_v2
 FROM ${BASE_IMAGE}
 
-# Benchmark clients: add their missing packages without resolving or
+# Standalone concurrency client; add its missing packages without resolving or
 # upgrading the base image's serving runtime dependencies.
 RUN python3 -m pip install --no-deps --no-cache-dir \
     aliyun-python-sdk-core==2.16.1 aliyun-python-sdk-kms==2.16.5 \
