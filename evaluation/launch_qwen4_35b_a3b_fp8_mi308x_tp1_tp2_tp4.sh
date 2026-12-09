@@ -46,6 +46,7 @@ command=(
   --served-model-name Qwen4-35B-A3B
   --host "${HOST:-127.0.0.1}" --port "${PORT:-7080}"
   --trust-remote-code --tp-size "${TP_SIZE}"
+  --json-model-override-args '{"text_config":{"kv_fp4_quant":false}}'
   --attention-backend aiter --moe-runner-backend aiter
   --linear-attn-backend triton
   --linear-attn-prefill-backend aiter

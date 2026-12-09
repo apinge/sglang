@@ -338,7 +338,8 @@ Target model: [yinfeliu/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16](https://huggingface.co/
 
 Run from `evaluation/`. TP1/TP2/TP4 use the same launcher, model path
 `/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16`, port `7080` and served model name `Qwen4-35B-A3B`.
-The defaults are TP2, EAGLE MTP 3/1/4 and 256K context, with SDMA disabled.
+The defaults are TP2, EAGLE MTP 3/1/4 and 256K context, with SDMA and KV FP4 round-trip disabled.
+Weights remain PTPC FP8 and the KV cache uses BF16.
 Run one configuration at a time; override `MODEL_PATH` or `PORT` as needed.
 
 ### Launch server
@@ -355,6 +356,13 @@ TP_SIZE=2 MTP=0 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
 
 # TP4 + MTP
 TP_SIZE=4 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
+```
+
+To re-enable KV FP4 round-trip for comparison, append the model-config override:
+
+```bash
+TP_SIZE=2 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh \
+  --json-model-override-args '{"text_config":{"kv_fp4_quant":true}}'
 ```
 
 ### Run benchmark
