@@ -64,11 +64,85 @@ Qwen3.8 + MTP
    rm -rf python/pyproject.toml && mv python/pyproject_other.toml python/pyproject.toml
    SGLANG_BUILD_RUST_EXTS=none pip install -e "python[all_hip]"
   ```
+5. Install ATOM (only for ATOM evaluation):
+
+   Reuse the production environment prepared above. Clone the compatibility branch into a new
+   `/opt/ATOM` directory. If that directory already exists, verify its branch/commit and preserve
+   local changes instead of cloning over it.
+
+   ```bash
+   cd /opt
+   git clone --single-branch --branch compat/qwen38-sglang-production-aiter \
+     https://github.com/apinge/ATOM.git /opt/ATOM
+   ```
+
+   Install only ATOM itself with the same system Python used to launch SGLang:
+
+   ```bash
+   cd /opt/ATOM
+   ATOM_MESH_BUILD=0 python -m pip install --no-deps --no-build-isolation -e .
+   ```
+
+   This uses the existing build tools (`setuptools` with `editable_wheel` support, `wheel`, and
+   `setuptools-scm`; the current environment has versions 81.0.0, 0.47.0, and 10.2.1 respectively).
+   `--no-deps` preserves the production dependencies, and `--no-build-isolation` reuses these
+   build tools. Keep both flags: this ATOM branch declares Transformers 5.16.1, while the tested
+   production environment uses 5.12.1. `ATOM_MESH_BUILD=0` skips the Rust mesh build, which is not
+   needed for this SGLang plugin launch. No venv or rebuild of Torch, SGLang, or AITER is required
+   for this installation; kernels may still JIT-compile on first use.
+
+   Check that the SGLang plugin entry point is installed without loading it:
+
+   ```bash
+   python - <<'PY'
+   from importlib.metadata import entry_points
+
+   plugin = next(p for p in entry_points(group="sglang.srt.plugins") if p.name == "atom_sglang")
+   assert plugin.value == "atom.plugin.sglang.register:register_plugin"
+   print("ATOM plugin:", plugin.value)
+   PY
+   ```
+
+   Before starting any pure SGLang evaluation in this shared environment, apply the three
+   isolation settings in [ATOM Qwen3.8 and Native SGLang](#atom-qwen38-and-native-sglang) below.
+
+
+## ATOM Qwen3.8 and Native SGLang
+
+The final ATOM evaluation uses the
+[apinge/ATOM `compat/qwen38-sglang-production-aiter` branch](https://github.com/apinge/ATOM/tree/compat/qwen38-sglang-production-aiter).
+It shares the existing production SGLang/AITER environment and system Python; no venv is required.
+
+Launch Qwen3.8 + MTP with
+[`evaluation/launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh`](launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh):
+
+```bash
+cd /opt/sglang
+bash evaluation/launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh
+```
+
+This launcher explicitly selects `SGLANG_PLUGINS=atom_sglang` and sets both external model and
+multimodal processor packages to `atom.plugin.sglang.models`.
+
+For **pure SGLang** evaluation, including Qwen3.5 and Qwen3.8, add the following to each native
+launch script **before any Python process starts**, including preflight checks:
+
+```bash
+export SGLANG_PLUGINS=none
+unset SGLANG_EXTERNAL_MODEL_PACKAGE
+unset SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE
+```
+
+In the current SGLang version, an unset or empty `SGLANG_PLUGINS` loads all installed plugins,
+including a globally installed ATOM plugin. Clearing only the two external package variables
+does not prevent ATOM from applying runtime patches. `none` is a non-matching plugin allowlist
+in this environment and prevents that automatic loading. Run the launchers with `bash` rather
+than `source` so their settings stay within their own processes.
 
 
 ## Tokenizer
 
-- Qwen3.5 and Qwen3.8 launch scripts select `--tokenizer-backend fastokens`.
+- Native SGLang Qwen3.5 and Qwen3.8 launch scripts select `--tokenizer-backend fastokens`.
   The HIP dependencies in `python/pyproject_other.toml` install Fastokens 0.3.6.
 - Qwen3.8 base, MTP, and R-Fork CI cases share the TP2/TP4/TP8 launcher.
   The TP1 and long-context launchers also select Fastokens; R-Fork wrappers
