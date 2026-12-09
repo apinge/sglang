@@ -30,7 +30,7 @@ if [[ -n "${CACHE_HIT_RATE:-}" ]]; then
             --model-path None --base-url "http://${host}:${port}" --local-tokenizer-path "$model" \
             --dataset-name "$dataset_name" --dataset-path "$dataset_path" --seed "${BENCH_SEED:-42}" \
             --batch-size "${batch_sizes[@]}" --input-len "$input_tokens" --output-len "$output_len" \
-            --skip-warmup --cache-hit-rate "$CACHE_HIT_RATE" --result-filename "$result" 2>&1 | tee "$log_file"
+            --skip-warmup --cache-hit-rate "$CACHE_HIT_RATE" --result-filename "$result" 2>&1 | tee -a "$log_file"
     }
     if (( warmup_requests > 0 )); then
         run_batches "$warmup_requests" 32 /dev/null

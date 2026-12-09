@@ -67,7 +67,7 @@ CASES = [
         0.970,
     ),
     (
-        "Qwen3.5-35B-TP2-c1",
+        "Qwen3.5-35B-TP2-C1",
         "Qwen3.5-35B-A3B-PTPC-FP8",
         2,
         "base",
@@ -104,6 +104,14 @@ CASES = [
 # Off the daily schedule, CI runs these only when selected explicitly: they take
 # four GPUs and check startup paths rather than serving accuracy or speed.
 DAILY_ONLY_CASES = {"Qwen3.8-Flash-TP2-RFork"}
+# Radix-cache performance workloads; the launcher enables the cache for them.
+CACHE_HIT_CASES = {
+    "Qwen3.5-35B-TP2-C1": dict(
+        INPUT_TOKENS="12000", OUTPUT_TOKENS="100", CACHE_HIT_RATE="0.42"
+    ),
+}
+# Daily pressure already exercises their launcher through the base case.
+PR_ONLY_CASES = set(CACHE_HIT_CASES)
 # R-Fork validates startup and transferred weights; serving cases also test images.
 MULTIMODAL_CASES = {case[0] for case in CASES if case[3] != "rfork"}
 
@@ -114,15 +122,9 @@ def matrix_cases(selected, event_name):
     unknown = selected - set(ids)
     if unknown:
         raise ValueError(f"Unknown cases: {', '.join(sorted(unknown))}")
-    if event_name == "schedule":
-        # Daily pressure already exercises this launcher through the 8K base case.
-        excluded = {"Qwen3.5-35B-TP2-c1"}
-        if unsupported := selected & excluded:
-            raise ValueError(f"Run {', '.join(sorted(unsupported))} without --pressure")
-    else:
-        excluded = DAILY_ONLY_CASES
     if selected:
         return [name for name in ids if name in selected]
+    excluded = PR_ONLY_CASES if event_name == "schedule" else DAILY_ONLY_CASES
     return [name for name in ids if name not in excluded]
 
 
@@ -209,7 +211,7 @@ def http_json(url):
 
 
 def wait_ready(server, url, case, model_path, served_name, timeout):
-    radix_enabled = case[3] == "dflash" or case[0] == "Qwen3.5-35B-TP2-c1"
+    radix_enabled = case[3] == "dflash" or case[0] in CACHE_HIT_CASES
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if server.poll() is not None:
@@ -231,7 +233,7 @@ def wait_ready(server, url, case, model_path, served_name, timeout):
             != {"base": None, "dflash": "DFLASH", "mtp": "EAGLE", "rfork": None}[
                 case[3]
             ]
-            or args.get("disable_radix_cache") != (not radix_enabled)
+            or bool(args.get("disable_radix_cache")) != (not radix_enabled)
             or args.get("mm_feature_transport") != "cuda_ipc"
         ):
             raise ValueError(
@@ -768,7 +770,7 @@ def run_case(case, args, directory, row):
         or f"{os.environ.get('ROCM_PATH') or '/opt/rocm'}/lib/rocm_sysdeps/lib",
         LIBVA_DRIVER_NAME=os.environ.get("LIBVA_DRIVER_NAME") or "radeonsi",
     )
-    if name == "Qwen3.5-35B-TP2-c1":
+    if name in CACHE_HIT_CASES:
         env["ENABLE_RADIX_CACHE"] = "1"
     if mode == "dflash":
         env["DRAFT_MODEL_PATH"] = str(
@@ -851,13 +853,8 @@ def run_case(case, args, directory, row):
                 and not args.smoke
             ):
                 phase_env = dict(env, MAX_CONCURRENCY="8", NUM_PROMPTS="256")
-            elif phase == "performance" and name == "Qwen3.5-35B-TP2-c1":
-                phase_env = dict(
-                    env,
-                    INPUT_TOKENS="12000",
-                    OUTPUT_TOKENS="100",
-                    CACHE_HIT_RATE="0.42",
-                )
+            elif phase == "performance" and name in CACHE_HIT_CASES:
+                phase_env = dict(env, **CACHE_HIT_CASES[name])
             try:
                 run_phase(script, directory, phase_env, server, timeout)
                 if phase == "accuracy":
@@ -1118,8 +1115,6 @@ def summarize_ci():
 def run(args):
     pressure = getattr(args, "pressure", False)
     selected = {name.strip() for name in args.case.split(",") if name.strip()}
-    if pressure:
-        selected = set(matrix_cases(selected, "schedule"))
     unknown = selected - {case[0] for case in CASES}
     if unknown:
         raise ValueError(f"Unknown cases: {', '.join(sorted(unknown))}")

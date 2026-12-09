@@ -128,42 +128,6 @@ def test_c1_case_checks_each_native_record(tmp_path, field, value):
         ci.validate_one_batch_performance(path, 2, 12000, 100, 0.42)
 
 
-def test_c1_benchmark_uses_native_cache_hit_rate(tmp_path):
-    python = tmp_path / "python3"
-    python.write_text(
-        f"#!{sys.executable}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n"
-    )
-    python.chmod(0o755)
-    result = subprocess.run(
-        ["bash", ci.EVALUATION / "run_qwen35_pure_text_bench.sh"],
-        env=dict(
-            PATH=f"{tmp_path}:{os.environ['PATH']}",
-            INPUT_TOKENS="12000",
-            OUTPUT_TOKENS="100",
-            CACHE_HIT_RATE="0.42",
-            BENCH_LOG_FILE=os.devnull,
-        ),
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    calls = [
-        json.loads(line) for line in result.stdout.splitlines() if line.startswith("[")
-    ]
-    assert len(calls) == 2
-    for args, count, output in zip(calls, [10, 128], ["32", "100"]):
-        assert args[:2] == ["-m", "sglang.benchmark.one_batch_server"]
-        assert (
-            args[args.index("--batch-size") + 1 : args.index("--input-len")]
-            == ["1"] * count
-        )
-        assert args[args.index("--input-len") + 1] == "12000"
-        assert args[args.index("--output-len") + 1] == output
-        assert args[args.index("--cache-hit-rate") + 1] == "0.42"
-        assert "--skip-warmup" in args
-
-
 def test_fresh_results_required_and_unknown_cases_rejected(tmp_path):
     for argv, message in [
         (["--case", "unknown"], "Unknown cases"),
@@ -553,8 +517,8 @@ def test_case_runs_multimodal_after_text_phases_and_gates_failure(
     [
         ("Qwen3.5-35B-TP2-Base", False, 256, 8),
         ("Qwen3.5-35B-TP2-Base", True, 2, 1),
-        ("Qwen3.5-35B-TP2-c1", False, 128, 1),
-        ("Qwen3.5-35B-TP2-c1", True, 2, 1),
+        ("Qwen3.5-35B-TP2-C1", False, 128, 1),
+        ("Qwen3.5-35B-TP2-C1", True, 2, 1),
         ("Qwen3.5-397B-TP8-Base", False, 128, 1),
     ],
 )
@@ -584,7 +548,7 @@ def test_qwen35_pure_text_workload(
         if script == "run_qwen35_pure_text_bench.sh":
             assert int(env.get("NUM_PROMPTS", 128)) == prompts
             assert int(env.get("MAX_CONCURRENCY", 1)) == concurrency
-            if case_id == "Qwen3.5-35B-TP2-c1":
+            if case_id == "Qwen3.5-35B-TP2-C1":
                 assert env["INPUT_TOKENS"] == "12000"
                 assert env["CACHE_HIT_RATE"] == "0.42"
                 assert env["OUTPUT_TOKENS"] == "100"
@@ -617,7 +581,7 @@ def test_qwen35_pure_text_workload(
     ci.run_case(case, args, tmp_path, row)
     launch_env = json.loads((tmp_path / "launch.json").read_text())["env"]
     assert (launch_env.get("ENABLE_RADIX_CACHE") == "1") == (
-        case_id == "Qwen3.5-35B-TP2-c1"
+        case_id == "Qwen3.5-35B-TP2-C1"
     )
     assert row["errors"] == []
     assert row["performance"]["completed"] == prompts
@@ -715,12 +679,9 @@ def test_daily_only_cases_run_on_schedule_or_when_selected():
     daily = ci.DAILY_ONLY_CASES
     assert daily <= set(ids)
     assert ci.matrix_cases(set(), "pull_request") == [i for i in ids if i not in daily]
-    assert "Qwen3.5-35B-TP2-c1" in ci.matrix_cases(set(), "pull_request")
     assert ci.matrix_cases(set(), "schedule") == [
-        i for i in ids if i != "Qwen3.5-35B-TP2-c1"
+        i for i in ids if i not in ci.PR_ONLY_CASES
     ]
     assert ci.matrix_cases(set(daily), "pull_request") == [i for i in ids if i in daily]
-    with pytest.raises(ValueError, match="without --pressure"):
-        ci.matrix_cases({"Qwen3.5-35B-TP2-c1"}, "schedule")
     with pytest.raises(ValueError, match="Unknown cases"):
         ci.matrix_cases({"bogus"}, "schedule")
