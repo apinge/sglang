@@ -67,7 +67,7 @@ CASES = [
         0.970,
     ),
     (
-        "Qwen3.5-35B-TP2-Base-5K",
+        "Qwen3.5-35B-TP2-Base-12K",
         "Qwen3.5-35B-A3B-PTPC-FP8",
         2,
         "base",
@@ -116,7 +116,7 @@ def matrix_cases(selected, event_name):
         raise ValueError(f"Unknown cases: {', '.join(sorted(unknown))}")
     if event_name == "schedule":
         # Daily pressure already exercises this launcher through the 8K base case.
-        excluded = {"Qwen3.5-35B-TP2-Base-5K"}
+        excluded = {"Qwen3.5-35B-TP2-Base-12K"}
         if unsupported := selected & excluded:
             raise ValueError(f"Run {', '.join(sorted(unsupported))} without --pressure")
     else:
@@ -209,6 +209,7 @@ def http_json(url):
 
 
 def wait_ready(server, url, case, model_path, served_name, timeout):
+    radix_enabled = case[3] == "dflash" or case[0] == "Qwen3.5-35B-TP2-Base-12K"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if server.poll() is not None:
@@ -230,7 +231,7 @@ def wait_ready(server, url, case, model_path, served_name, timeout):
             != {"base": None, "dflash": "DFLASH", "mtp": "EAGLE", "rfork": None}[
                 case[3]
             ]
-            or bool(args.get("disable_radix_cache")) != (case[3] != "dflash")
+            or args.get("disable_radix_cache") != (not radix_enabled)
             or args.get("mm_feature_transport") != "cuda_ipc"
         ):
             raise ValueError(
@@ -370,7 +371,12 @@ def check_required_log_lines(path, name, performance_ran):
 
 
 def validate_performance(
-    path, prompts, output_tokens, speculative=False, input_tokens=None
+    path,
+    prompts,
+    output_tokens,
+    speculative=False,
+    input_tokens=None,
+    cached_tokens=None,
 ):
     lines = [line for line in Path(path).read_text().splitlines() if line.strip()]
     if len(lines) != 1:
@@ -378,6 +384,11 @@ def validate_performance(
     data = json.loads(lines[0])
     if input_tokens is not None and data.get("input_lens") != [input_tokens] * prompts:
         raise ValueError(f"Expected {input_tokens} input tokens per request")
+    if (
+        cached_tokens is not None
+        and data.get("cached_tokens") != [cached_tokens] * prompts
+    ):
+        raise ValueError(f"Expected {cached_tokens} cached tokens per request")
     if (
         data.get("completed") != prompts
         or data.get("errors") != [""] * prompts
@@ -446,12 +457,12 @@ def check_server_log(path):
         )
 
 
-def run_phase(script, directory, env, server, timeout, *script_args):
+def run_phase(script, directory, env, server, timeout):
     script = Path(script)
     log = directory / (script.name + ".log")
     print(f"Running {script}; log: {log}", flush=True)
     with managed_process(
-        ["bash", str(EVALUATION / script), *script_args],
+        ["bash", str(EVALUATION / script)],
         log,
         env,
         directory,
@@ -732,6 +743,8 @@ def run_case(case, args, directory, row):
         or f"{os.environ.get('ROCM_PATH') or '/opt/rocm'}/lib/rocm_sysdeps/lib",
         LIBVA_DRIVER_NAME=os.environ.get("LIBVA_DRIVER_NAME") or "radeonsi",
     )
+    if name == "Qwen3.5-35B-TP2-Base-12K":
+        env["ENABLE_RADIX_CACHE"] = "1"
     if mode == "dflash":
         env["DRAFT_MODEL_PATH"] = str(
             model_path.with_name(model.replace("PTPC-FP8", "DFlash"))
@@ -807,18 +820,21 @@ def run_case(case, args, directory, row):
             if phase == "multimodal":
                 row[phase] = {"status": "failed"}
             phase_env = env
-            script_args = ()
             if (
                 phase == "performance"
                 and name == "Qwen3.5-35B-TP2-Base"
                 and not args.smoke
             ):
                 phase_env = dict(env, MAX_CONCURRENCY="8", NUM_PROMPTS="256")
-            elif phase == "performance" and name == "Qwen3.5-35B-TP2-Base-5K":
-                phase_env = dict(env, INPUT_TOKENS="5000", OUTPUT_TOKENS="100")
-                script_args = ("--tokenize-prompt",)
+            elif phase == "performance" and name == "Qwen3.5-35B-TP2-Base-12K":
+                phase_env = dict(
+                    env,
+                    INPUT_TOKENS="12000",
+                    OUTPUT_TOKENS="100",
+                    CACHED_PREFIX_TOKENS="5040",
+                )
             try:
-                run_phase(script, directory, phase_env, server, timeout, *script_args)
+                run_phase(script, directory, phase_env, server, timeout)
                 if phase == "accuracy":
                     row[phase] = validate_accuracy(directory / "gsm8k.json", args.smoke)
                     check_accuracy_gate(row[phase]["score"], baseline, args.smoke)
@@ -852,12 +868,14 @@ def run_case(case, args, directory, row):
                         )
                 else:
                     input_tokens = phase_env.get("INPUT_TOKENS")
+                    cached_tokens = phase_env.get("CACHED_PREFIX_TOKENS")
                     row[phase] = validate_performance(
                         directory / "performance.jsonl",
                         int(phase_env.get("NUM_PROMPTS", 128)),
                         int(phase_env.get("OUTPUT_TOKENS", output_tokens)),
                         speculative=mode != "base",
                         input_tokens=int(input_tokens) if input_tokens else None,
+                        cached_tokens=int(cached_tokens) if cached_tokens else None,
                     )
             except Exception as exc:
                 row["errors"].append(f"{phase}: {exc}")

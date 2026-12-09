@@ -97,11 +97,54 @@ def test_unlimited_benchmark_metadata_does_not_break_summary_json(tmp_path):
     assert metrics["output_throughput"] == 100 and "request_rate" not in metrics
 
 
-def test_5k_case_requires_5000_tokens_for_each_prompt(tmp_path):
+def test_12k_case_checks_each_input_and_cache_hit(tmp_path):
     path = tmp_path / "performance.jsonl"
-    path.write_text(json.dumps({"input_lens": [4999, 5001]}))
-    with pytest.raises(ValueError, match="5000 input tokens per request"):
-        ci.validate_performance(path, 2, 100, input_tokens=5000)
+    path.write_text(json.dumps({"input_lens": [11999, 12001]}))
+    with pytest.raises(ValueError, match="12000 input tokens per request"):
+        ci.validate_performance(path, 2, 100, input_tokens=12000)
+    path.write_text(
+        json.dumps({"input_lens": [12000, 12000], "cached_tokens": [5039, 5041]})
+    )
+    with pytest.raises(ValueError, match="5040 cached tokens per request"):
+        ci.validate_performance(path, 2, 100, input_tokens=12000, cached_tokens=5040)
+
+
+def test_cached_benchmark_primes_each_prefix_before_timing(tmp_path):
+    python = tmp_path / "python3"
+    python.write_text(
+        f"#!{sys.executable}\nimport json, os, sys\n"
+        'print(json.dumps([sys.argv[1:], os.getenv("SGLANG_IS_IN_CI")]))\n'
+    )
+    python.chmod(0o755)
+    result = subprocess.run(
+        ["bash", ci.EVALUATION / "run_qwen35_pure_text_bench.sh"],
+        env=dict(
+            PATH=f"{tmp_path}:{os.environ['PATH']}",
+            INPUT_TOKENS="12000",
+            OUTPUT_TOKENS="100",
+            CACHED_PREFIX_TOKENS="5040",
+            SGLANG_IS_IN_CI="true",
+            BENCH_LOG_FILE=os.devnull,
+        ),
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    calls = [
+        json.loads(line) for line in result.stdout.splitlines() if line.startswith("[[")
+    ]
+    flags = ("--random-input-len", "--random-output-len", "--num-prompts")
+    assert [
+        tuple(int(argv[argv.index(flag) + 1]) for flag in flags) for argv, _ in calls
+    ] == [(12000, 32, 10), (5040, 1, 128), (12000, 100, 128)]
+    for argv, _ in calls:
+        assert "--tokenize-prompt" in argv
+        assert argv[argv.index("--max-concurrency") + 1] == "1"
+        assert argv[argv.index("--warmup-requests") + 1] == "0"
+    assert ["--flush-cache" in argv for argv, _ in calls] == [True, True, False]
+    measured, ci_env = calls[-1]
+    assert "--cache-report" in measured and ci_env == "false"
 
 
 def test_fresh_results_required_and_unknown_cases_rejected(tmp_path):
@@ -493,8 +536,8 @@ def test_case_runs_multimodal_after_text_phases_and_gates_failure(
     [
         ("Qwen3.5-35B-TP2-Base", False, 256, 8),
         ("Qwen3.5-35B-TP2-Base", True, 2, 1),
-        ("Qwen3.5-35B-TP2-Base-5K", False, 128, 1),
-        ("Qwen3.5-35B-TP2-Base-5K", True, 2, 1),
+        ("Qwen3.5-35B-TP2-Base-12K", False, 128, 1),
+        ("Qwen3.5-35B-TP2-Base-12K", True, 2, 1),
         ("Qwen3.5-397B-TP8-Base", False, 128, 1),
     ],
 )
@@ -520,21 +563,20 @@ def test_qwen35_pure_text_workload(
     monkeypatch.setattr(ci, "wait_ready", lambda *args: {})
     monkeypatch.setattr(ci, "check_rocjpeg_log", lambda *args: None)
 
-    def run_phase(script, directory, env, server, timeout, *script_args):
+    def run_phase(script, directory, env, server, timeout):
         if script == "run_qwen35_pure_text_bench.sh":
             assert int(env.get("NUM_PROMPTS", 128)) == prompts
             assert int(env.get("MAX_CONCURRENCY", 1)) == concurrency
-            if case_id == "Qwen3.5-35B-TP2-Base-5K":
-                assert env["INPUT_TOKENS"] == "5000"
+            if case_id == "Qwen3.5-35B-TP2-Base-12K":
+                assert env["INPUT_TOKENS"] == "12000"
+                assert env["CACHED_PREFIX_TOKENS"] == "5040"
                 assert env["OUTPUT_TOKENS"] == "100"
-                assert script_args == ("--tokenize-prompt",)
                 assert env.get("WARMUP_REQUESTS") == ("1" if smoke else None)
                 assert env.get("NUM_PROMPTS") == ("2" if smoke else None)
-            else:
-                assert not script_args
             result = dict(
                 completed=prompts,
                 input_lens=[int(env.get("INPUT_TOKENS", 8000))] * prompts,
+                cached_tokens=[int(env.get("CACHED_PREFIX_TOKENS", 0))] * prompts,
                 errors=[""] * prompts,
                 output_lens=[int(env.get("OUTPUT_TOKENS", 500))] * prompts,
                 mean_ttft_ms=100,
@@ -554,6 +596,10 @@ def test_qwen35_pure_text_workload(
     (tmp_path / "server.log").write_text(QWEN35_TP2_OPTIMIZED_LOG)
     row = {"errors": []}
     ci.run_case(case, args, tmp_path, row)
+    launch_env = json.loads((tmp_path / "launch.json").read_text())["env"]
+    assert (launch_env.get("ENABLE_RADIX_CACHE") == "1") == (
+        case_id == "Qwen3.5-35B-TP2-Base-12K"
+    )
     assert row["errors"] == []
     assert row["performance"]["completed"] == prompts
 
@@ -650,12 +696,12 @@ def test_daily_only_cases_run_on_schedule_or_when_selected():
     daily = ci.DAILY_ONLY_CASES
     assert daily <= set(ids)
     assert ci.matrix_cases(set(), "pull_request") == [i for i in ids if i not in daily]
-    assert "Qwen3.5-35B-TP2-Base-5K" in ci.matrix_cases(set(), "pull_request")
+    assert "Qwen3.5-35B-TP2-Base-12K" in ci.matrix_cases(set(), "pull_request")
     assert ci.matrix_cases(set(), "schedule") == [
-        i for i in ids if i != "Qwen3.5-35B-TP2-Base-5K"
+        i for i in ids if i != "Qwen3.5-35B-TP2-Base-12K"
     ]
     assert ci.matrix_cases(set(daily), "pull_request") == [i for i in ids if i in daily]
     with pytest.raises(ValueError, match="without --pressure"):
-        ci.matrix_cases({"Qwen3.5-35B-TP2-Base-5K"}, "schedule")
+        ci.matrix_cases({"Qwen3.5-35B-TP2-Base-12K"}, "schedule")
     with pytest.raises(ValueError, match="Unknown cases"):
         ci.matrix_cases({"bogus"}, "schedule")

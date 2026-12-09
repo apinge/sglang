@@ -41,6 +41,11 @@ fi
 
 
 model="${MODEL_PATH:-/models/Qwen3.5-35B-A3B-PTPC-FP8/}"
+cache_args=(--disable-radix-cache)
+if [[ "${ENABLE_RADIX_CACHE:-0}" == 1 ]]; then
+  # Donate the exact end-of-prefill state, including non-64-aligned prefixes.
+  cache_args=(--mamba-radix-cache-strategy no_buffer --page-size 1 --disable-overlap-schedule)
+fi
 
 "${SERVER_PYTHON:-python3}" -m sglang.launch_server \
   --host "${HOST:-0.0.0.0}" --port "${PORT:-7080}" --served-model-name "${SERVED_MODEL_NAME:-$model}" \
@@ -63,7 +68,7 @@ model="${MODEL_PATH:-/models/Qwen3.5-35B-A3B-PTPC-FP8/}"
   --mm-attention-backend aiter_attn \
   --enable-strict-thinking \
   --kv-cache-dtype fp8_e4m3 \
-  --disable-radix-cache \
+  "${cache_args[@]}" \
   --watchdog-timeout 1200 \
   2>&1 | tee "${LOG_FILE:-${ROOT}/logs/server/qwen3.5-35B-fp8_tp2_disable_prefix_cache.log}"
   # --linear-attn-backend aiter \
