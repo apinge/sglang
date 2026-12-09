@@ -349,14 +349,12 @@ python3 scripts/ci/qwen4_ci.py --models-root /raid/models \
 For serving cases, the default command runs **performance, GSM8K accuracy, then a multimodal smoke test** against the
 same server. The R-Fork case checks startup, transferred weights, and GSM8K instead.
 Use it without `--accuracy-only` or `--smoke` for the full workload.
-The default performance workload uses 10 warmup requests. `Qwen3.5-35B-TP2-Base` runs
+Performance uses 10 warmup requests. `Qwen3.5-35B-TP2-Base` runs
 `run_qwen35_pure_text_bench.sh` with 256 random requests at concurrency 8.
 Other serving cases use 128 random requests at concurrency 1.
-`Qwen3.5-35B-TP2-C1` runs `sglang.benchmark.one_batch_server --cache-hit-rate 0.42` against the TP2
-server with radix caching and metrics enabled. Each batch has one random request. The benchmark flushes
-and primes its 5,040-token prefix before timing the 12,000-input, 100-output request. CI checks the measured
-hit rate for every batch.
-The other Qwen3.5 workloads use 8,000 input / 500 output tokens, and Qwen3.8 uses 12,000 / 350.
+Qwen3.5 uses 8,000 input / 500 output tokens, and Qwen3.8 uses 12,000 / 350.
+`Qwen3.5-35B-TP2-C1` instead runs `sglang.benchmark.one_batch_server` with radix cache enabled: one request per
+batch, 12,000 input / 100 output tokens, and a 42% cache hit rate that CI checks for every request.
 Accuracy scores 200 examples and enforces the recorded gate.
 `Qwen3.5-35B-TP2-Base` also fails when its server log does not show the FlyDSL GDN decode or, after the full
 performance phase, the SDMA all-reduce overlap, so a missing mori cannot pass silently.
@@ -408,7 +406,7 @@ comma-separated case IDs from the table below.
 The command exits nonzero for launch errors, incomplete requests, invalid results, or an accuracy regression. Logs, native JSON/HTML reports, and `summary.md` are written under the fresh output directory. Build provenance lists the source commits and installed package versions. Keep `QWEN4_WORK_ROOT` outside `/home` on hosts with limited home storage; Docker layers remain in the daemon's data root.
 Use a fresh `--output-dir` for each direct evaluator run. Ordinary evaluations retain model-specific report filenames; strict GSM8K runs use `gsm8k.json/html`.
 
-Each serving case runs its configured performance workload and 200 GSM8K examples (the R-Fork case runs GSM8K only). The accuracy gate permits at most a 3% relative drop: `score >= recorded_reference * 0.97`; performance thresholds are advisory.
+Default runs evaluate all cases with 128 fixed-length performance requests and 200 GSM8K examples each (the R-Fork case runs GSM8K only). The accuracy gate permits at most a 3% relative drop: `score >= recorded_reference * 0.97`; performance thresholds are advisory.
 
 
 | Case ID                 | Reference | Minimum correct / 200 |

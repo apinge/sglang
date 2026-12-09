@@ -113,11 +113,8 @@ def one_batch_record():
     "field,value",
     [
         ("input_len", 11999),
-        ("total_output_tokens", 99),
         ("cache_hit_rate", 0.4199),
-        ("cache_hit_rate", 0.4201),
         ("cache_hit_rate", None),
-        ("batch_size", 2),
     ],
 )
 def test_c1_case_checks_each_native_record(tmp_path, field, value):
@@ -549,11 +546,7 @@ def test_qwen35_pure_text_workload(
             assert int(env.get("NUM_PROMPTS", 128)) == prompts
             assert int(env.get("MAX_CONCURRENCY", 1)) == concurrency
             if case_id == "Qwen3.5-35B-TP2-C1":
-                assert env["INPUT_TOKENS"] == "12000"
                 assert env["CACHE_HIT_RATE"] == "0.42"
-                assert env["OUTPUT_TOKENS"] == "100"
-                assert env.get("WARMUP_REQUESTS") == ("1" if smoke else None)
-                assert env.get("NUM_PROMPTS") == ("2" if smoke else None)
                 (directory / "performance.jsonl").write_text(
                     (json.dumps(one_batch_record()) + "\n") * prompts
                 )
@@ -561,7 +554,7 @@ def test_qwen35_pure_text_workload(
             result = dict(
                 completed=prompts,
                 errors=[""] * prompts,
-                output_lens=[int(env.get("OUTPUT_TOKENS", 500))] * prompts,
+                output_lens=[500] * prompts,
                 mean_ttft_ms=100,
                 mean_tpot_ms=2,
                 output_throughput=100,

@@ -8,7 +8,6 @@ num_prompts="${NUM_PROMPTS:-128}"
 max_concurrency="${MAX_CONCURRENCY:-1}"
 warmup_requests="${WARMUP_REQUESTS:-10}"
 dataset_name="${DATASET_NAME:-random}"
-dataset_path="${DATASET_PATH:-/models/benchmark_datasets/ShareGPT_V3_unfiltered_cleaned_split.json}"
 host="${BENCH_HOST:-localhost}"
 port="${BENCH_PORT:-7080}"
 log_file="${BENCH_LOG_FILE:-pure_text_perf.log}"
@@ -28,7 +27,8 @@ if [[ -n "${CACHE_HIT_RATE:-}" ]]; then
         for ((i=0; i<count; i++)); do batch_sizes+=(1); done
         python3 -m sglang.benchmark.one_batch_server \
             --model-path None --base-url "http://${host}:${port}" --local-tokenizer-path "$model" \
-            --dataset-name "$dataset_name" --dataset-path "$dataset_path" --seed "${BENCH_SEED:-42}" \
+            --dataset-name "$dataset_name" --seed "${BENCH_SEED:-42}" \
+            --dataset-path "${DATASET_PATH:-/models/benchmark_datasets/ShareGPT_V3_unfiltered_cleaned_split.json}" \
             --batch-size "${batch_sizes[@]}" --input-len "$input_tokens" --output-len "$output_len" \
             --skip-warmup --cache-hit-rate "$CACHE_HIT_RATE" --result-filename "$result" 2>&1 | tee -a "$log_file"
     }
@@ -43,7 +43,7 @@ python3 -m sglang.bench_serving \
     --backend sglang \
     --model "${model}" \
     --served-model-name "${BENCH_SERVED_MODEL:-$model}" \
-    --dataset-path "$dataset_path" \
+    --dataset-path "${DATASET_PATH:-/models/benchmark_datasets/ShareGPT_V3_unfiltered_cleaned_split.json}" \
     --seed "${BENCH_SEED:-42}" \
     --flush-cache --output-details \
     --output-file "${BENCH_OUTPUT_FILE:-performance.jsonl}" \
