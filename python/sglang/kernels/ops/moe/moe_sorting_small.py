@@ -669,3 +669,34 @@ def apply_aiter_moe_sort_dispatch_patch_gfx942() -> None:
 
     fm.moe_sorting = moe_sorting_wrapper
     logger.info("aiter gfx942 MoE sort dispatch patch applied")
+
+
+def untuned_moe_block_m(token: int, topk: int, expert: int, inter_dim: int) -> int:
+    """M tile for aiter's untuned 2-stage MoE, from the routed tokens per expert.
+
+    aiter's get_block_size_M balances CU rounds over the expert-padded grid and ignores
+    that most tiles are empty; for 257 experts it picks 128-row tiles for 9-32 and >= 129
+    tokens. Graph-timed on MI308X (bf16, hidden 2048, topk 9), 128-row tiles never win:
+    32-row tiles are 2-3x faster while experts see <= 32 tokens on average (up to ~512
+    when inter_dim per rank is < 512), 64-row tiles are 2-10% faster than 128 above that.
+    """
+    per_expert = token * topk / expert
+    if per_expert <= 32 or (inter_dim < 512 and per_expert <= 512):
+        return 32
+    return 64
+
+
+@functools.cache
+def apply_aiter_moe_untuned_block_m_patch() -> None:
+    """Use untuned_moe_block_m for aiter MoE shapes without a tuned config (e.g. bf16)."""
+    try:
+        import aiter.fused_moe as fm
+    except ImportError as exc:
+        logger.info("aiter untuned MoE block_m patch not applied: %s", exc)
+        return
+    if not hasattr(fm, "get_block_size_M"):
+        logger.info("aiter untuned MoE block_m patch not applied: no get_block_size_M")
+        return
+    fm.get_block_size_M = untuned_moe_block_m
+    fm.get_2stage_cfgs.cache_clear()
+    logger.info("aiter untuned MoE block_m patch applied")
