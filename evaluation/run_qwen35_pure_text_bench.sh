@@ -19,14 +19,6 @@ echo "max concurrency: ${max_concurrency}"
 echo "num prompts: ${num_prompts}"
 echo "dataset-name: ${dataset_name}"
 
-gsp_args=()
-if [[ "${dataset_name}" == generated-shared-prefix ]]; then
-    # One shared PREFIX_TOKENS system prompt; each request appends a unique question.
-    gsp_args=(--gsp-num-groups 1 --gsp-prompts-per-group "${num_prompts}"
-        --gsp-system-prompt-len "${PREFIX_TOKENS}" --gsp-question-len "$((input_tokens - PREFIX_TOKENS))"
-        --gsp-output-len "${output_tokens}" --cache-report)
-fi
-
 python3 -m sglang.bench_serving \
     --backend sglang \
     --model "${model}" \
@@ -43,4 +35,4 @@ python3 -m sglang.bench_serving \
     --random-output-len "${output_tokens}" \
     --random-range-ratio 1.0 \
     --warmup-requests "${warmup_requests}" \
-    --max-concurrency "${max_concurrency}" "${gsp_args[@]}" 2>&1 | tee "${log_file}"
+    --max-concurrency "${max_concurrency}" 2>&1 | tee "${log_file}"

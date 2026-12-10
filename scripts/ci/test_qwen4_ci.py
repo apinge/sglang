@@ -487,7 +487,6 @@ def test_case_runs_multimodal_after_text_phases_and_gates_failure(
         ("Qwen3.5-35B-TP2-Base", False, 256, 8),
         ("Qwen3.5-35B-TP2-Base", True, 2, 1),
         ("Qwen3.5-35B-TP2-C1", False, 128, 1),
-        ("Qwen3.5-35B-TP2-C1", True, 2, 1),
         ("Qwen3.5-397B-TP8-Base", False, 128, 1),
     ],
 )
@@ -517,13 +516,10 @@ def test_qwen35_pure_text_workload(
         if script == "run_qwen35_pure_text_bench.sh":
             assert int(env.get("NUM_PROMPTS", 128)) == prompts
             assert int(env.get("MAX_CONCURRENCY", 1)) == concurrency
-            if case_id == "Qwen3.5-35B-TP2-C1":
-                assert env["DATASET_NAME"] == "generated-shared-prefix"
-                assert env["PREFIX_TOKENS"] == "5040"
             result = dict(
                 completed=prompts,
                 errors=[""] * prompts,
-                output_lens=[int(env.get("OUTPUT_TOKENS", 500))] * prompts,
+                output_lens=[500] * prompts,
                 mean_ttft_ms=100,
                 mean_tpot_ms=2,
                 output_throughput=100,
@@ -541,10 +537,6 @@ def test_qwen35_pure_text_workload(
     (tmp_path / "server.log").write_text(QWEN35_TP2_OPTIMIZED_LOG)
     row = {"errors": []}
     ci.run_case(case, args, tmp_path, row)
-    launch_env = json.loads((tmp_path / "launch.json").read_text())["env"]
-    assert (launch_env.get("ENABLE_RADIX_CACHE") == "1") == (
-        case_id == "Qwen3.5-35B-TP2-C1"
-    )
     assert row["errors"] == []
     assert row["performance"]["completed"] == prompts
 

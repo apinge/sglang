@@ -104,15 +104,6 @@ CASES = [
 # Off the daily schedule, CI runs these only when selected explicitly: they take
 # four GPUs and check startup paths rather than serving accuracy or speed.
 DAILY_ONLY_CASES = {"Qwen3.8-Flash-TP2-RFork"}
-# Shared-prefix performance workloads; the launcher enables radix cache for them.
-CACHE_HIT_CASES = {
-    "Qwen3.5-35B-TP2-C1": dict(
-        DATASET_NAME="generated-shared-prefix",
-        INPUT_TOKENS="12000",
-        OUTPUT_TOKENS="100",
-        PREFIX_TOKENS="5040",
-    ),
-}
 # R-Fork validates startup and transferred weights; serving cases also test images.
 MULTIMODAL_CASES = {case[0] for case in CASES if case[3] != "rfork"}
 
@@ -213,13 +204,8 @@ def http_json(url):
 
 
 def wait_ready(server, url, case, model_path, served_name, timeout):
-    # Qwen3.8 launch scripts run with radix cache enabled (#120), as do DFlash and
-    # cache-hit cases.
-    radix_enabled = (
-        case[3] == "dflash"
-        or case[0].startswith("Qwen3.8-")
-        or case[0] in CACHE_HIT_CASES
-    )
+    # Qwen3.8 launch scripts run with radix cache enabled (#120), as do DFlash cases.
+    radix_enabled = case[3] == "dflash" or case[0].startswith("Qwen3.8-")
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if server.poll() is not None:
@@ -739,8 +725,6 @@ def run_case(case, args, directory, row):
         or f"{os.environ.get('ROCM_PATH') or '/opt/rocm'}/lib/rocm_sysdeps/lib",
         LIBVA_DRIVER_NAME=os.environ.get("LIBVA_DRIVER_NAME") or "radeonsi",
     )
-    if name in CACHE_HIT_CASES:
-        env["ENABLE_RADIX_CACHE"] = "1"
     if mode == "dflash":
         env["DRAFT_MODEL_PATH"] = str(
             model_path.with_name(model.replace("PTPC-FP8", "DFlash"))
@@ -822,8 +806,6 @@ def run_case(case, args, directory, row):
                 and not args.smoke
             ):
                 phase_env = dict(env, MAX_CONCURRENCY="8", NUM_PROMPTS="256")
-            elif phase == "performance" and name in CACHE_HIT_CASES:
-                phase_env = dict(env, **CACHE_HIT_CASES[name])
             try:
                 run_phase(script, directory, phase_env, server, timeout)
                 if phase == "accuracy":
@@ -861,7 +843,7 @@ def run_case(case, args, directory, row):
                     row[phase] = validate_performance(
                         directory / "performance.jsonl",
                         int(phase_env.get("NUM_PROMPTS", 128)),
-                        int(phase_env.get("OUTPUT_TOKENS", output_tokens)),
+                        output_tokens,
                         speculative=mode != "base",
                     )
             except Exception as exc:

@@ -41,11 +41,6 @@ fi
 
 
 model="${MODEL_PATH:-/models/Qwen3.5-35B-A3B-PTPC-FP8/}"
-cache_args=(--disable-radix-cache)
-if [[ "${ENABLE_RADIX_CACHE:-0}" == 1 ]]; then
-  # no_buffer requires page size 1 without the overlap scheduler.
-  cache_args=(--mamba-radix-cache-strategy no_buffer --page-size 1 --disable-overlap-schedule)
-fi
 
 "${SERVER_PYTHON:-python3}" -m sglang.launch_server \
   --host "${HOST:-0.0.0.0}" --port "${PORT:-7080}" --served-model-name "${SERVED_MODEL_NAME:-$model}" \
@@ -68,7 +63,7 @@ fi
   --mm-attention-backend aiter_attn \
   --enable-strict-thinking \
   --kv-cache-dtype fp8_e4m3 \
-  "${cache_args[@]}" \
+  --disable-radix-cache \
   --watchdog-timeout 1200 \
   2>&1 | tee "${LOG_FILE:-${ROOT}/logs/server/qwen3.5-35B-fp8_tp2_disable_prefix_cache.log}"
   # --linear-attn-backend aiter \
