@@ -13,6 +13,10 @@ import triton
 import triton.language as tl
 from torch import nn
 
+from sglang.kernels.ops.attention.dsv4.fused_fake_quant_kv import (
+    fake_quant_compressed_kv_fused,
+    fake_quant_compressed_kv_fused_supported,
+)
 from sglang.kernels.ops.attention.dsv4.torch_quant import fake_quant_compressed_kv
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
@@ -2013,8 +2017,14 @@ class Qwen4ExpAttentionDecoderLayer(
         )
 
         if self.kv_fp4_quant:
-            k = fake_quant_compressed_kv(k)
-            v = fake_quant_compressed_kv(v)
+            if (
+                envs.SGLANG_KV_FP4_FUSED.get()
+                and fake_quant_compressed_kv_fused_supported(k, v)
+            ):
+                k, v = fake_quant_compressed_kv_fused(k, v)
+            else:
+                k = fake_quant_compressed_kv(k)
+                v = fake_quant_compressed_kv(v)
 
         if overlap_indexer:
             with torch.cuda.stream(self.alt_stream):
