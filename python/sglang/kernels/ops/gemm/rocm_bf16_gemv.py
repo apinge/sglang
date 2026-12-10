@@ -110,8 +110,42 @@ def _mfma(
 # {(N, K): {M upper bound: config}}. Only listed shapes use these kernels; untuned
 # shapes measured slower than hipBLASLt for some M (N <= 24576, or K=5120).
 # Tuned on MI308X with benchmark/kernels/rocm_bf16_gemv/tune_rocm_bf16_gemv.py
-# for the Qwen3.8-Flash-Next lm_head shards (TP1/2/4/8).
+# for the Qwen3.8-Flash-Next lm_head shards (TP1/2/4/8) and the Qwen4-35B-A3B
+# (hidden 2048) lm_head shards (TP1/2/4).
 _GFX942_CONFIGS = {
+    (248320, 2048): {
+        1: _gemv(8, 512, 1, 2, 0, ".cg"),
+        2: _mfma(16, 64, 256, 1, 1, 0, ".cg"),
+        4: _mfma(16, 64, 256, 1, 1, 2, ".cg"),
+        8: _mfma(16, 128, 256, 2, 1, 0, ".cg"),
+        16: _mfma(16, 128, 256, 2, 1, 2, ".cg"),
+        24: _mfma(32, 64, 256, 2, 1, 3, ".cg"),
+        32: _mfma(32, 64, 256, 2, 1, 3, ".cg"),
+        48: _mfma(64, 128, 256, 4, 1, 0, ".cg"),
+        64: _mfma(64, 128, 256, 4, 1, 0, ".cg"),
+    },
+    (124160, 2048): {
+        1: _gemv(16, 512, 4, 1, 0, ".cg"),
+        2: _mfma(16, 64, 256, 1, 1, 0, ".cg"),
+        4: _mfma(16, 128, 256, 2, 1, 2, ".cg"),
+        8: _mfma(16, 128, 256, 2, 1, 2, ".cg"),
+        16: _mfma(16, 128, 256, 2, 1, 2, ".cg"),
+        24: _mfma(32, 64, 256, 2, 1, 3, ".cg"),
+        32: _mfma(32, 64, 256, 2, 1, 3, ".cg"),
+        48: _mfma(64, 128, 256, 4, 1, 0, ".cg"),
+        64: _mfma(64, 128, 256, 4, 1, 0, ".cg"),
+    },
+    (62080, 2048): {
+        1: _gemv(8, 512, 1, 2, 0, ".cg"),
+        2: _mfma(16, 64, 256, 1, 1, 2, ".cg"),
+        4: _mfma(16, 64, 256, 1, 1, 2, ".cg"),
+        8: _mfma(16, 64, 256, 1, 1, 2, ".cg"),
+        16: _mfma(16, 64, 256, 1, 1, 2, ".cg"),
+        24: _mfma(32, 64, 256, 2, 1, 3, ".cg"),
+        32: _mfma(32, 64, 256, 2, 1, 3, ".cg"),
+        48: _mfma(64, 128, 128, 4, 1, 4, ".cg"),
+        64: _mfma(64, 128, 256, 4, 1, 0, ".cg"),
+    },
     (248320, 2560): {
         1: _gemv(8, 512, 1, 1, 0, ".cg"),
         2: _mfma(16, 64, 256, 1, 1, 2, ".cg"),
