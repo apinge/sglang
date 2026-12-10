@@ -119,12 +119,69 @@ def test_sparse_paged_reference(tokens, width, splits):
 
 
 @pytest.mark.parametrize(
+    "tokens", sorted({0, 129, *range(1, 33), *(4 * b for b in range(1, 33))})
+)
+def test_qwen4_tp2_decode_and_verify_rows(tokens):
+    inputs = make_inputs(tokens=tokens, heads=8)
+    assert_reference(run(inputs), inputs)
+
+
+@pytest.mark.parametrize("splits", [1, 2, 4, 8, 16, 32, 64])
+def test_qwen4_tp2_explicit_splits(splits):
+    inputs = make_inputs(tokens=32, heads=8)
+    assert_reference(run(inputs, kv_splits=splits), inputs)
+
+
+def test_qwen4_tp2_int64_metadata():
+    inputs = list(make_inputs(tokens=32, heads=8))
+    for index in (4, 5, 6):
+        inputs[index] = inputs[index].to(torch.int64)
+    inputs[4][:, 2] = 2**40  # Invalid physical slots must not wrap to a valid slot.
+    assert_reference(run(inputs), inputs)
+
+
+def test_qwen4_tp2_other_cu_count_keeps_original_config(monkeypatch):
+    from sglang.srt.layers.attention.qsa import sparse_attn_decode as module
+
+    monkeypatch.setattr(module, "_device_info", lambda _: ("gfx942", 304))
+
+    def reject_tuned_config(*args):
+        pytest.fail("80-CU tuning selected on another gfx942 device")
+
+    monkeypatch.setattr(module, "_qwen4_tp2_config", reject_tuned_config)
+    inputs = make_inputs(tokens=32, heads=8)
+    assert_reference(run(inputs), inputs)
+
+
+def test_qwen4_tp2_kv_offsets_beyond_four_gib():
+    if torch.cuda.mem_get_info()[0] < 10 * 1024**3:
+        pytest.skip("needs two KV buffers larger than 4 GiB")
+    rows, context = 4, 128
+    first_slot = 2**32 // (256 * torch.bfloat16.itemsize)
+    shape = (first_slot + context, 1, 256)
+    k = torch.empty(shape, dtype=torch.bfloat16, device="cuda")
+    v = torch.empty_like(k)
+    k[first_slot:].normal_()
+    v[first_slot:].normal_()
+    q = torch.randn(rows, 8, 256, dtype=torch.bfloat16, device="cuda")
+    table = (first_slot + torch.arange(context, device="cuda")).int()[None, :]
+    indices = torch.full((rows, 2051), -1, dtype=torch.int32, device="cuda")
+    indices[:, :context] = torch.arange(context, device="cuda")
+    requests = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    lengths = torch.full((rows,), context, dtype=torch.int32, device="cuda")
+    inputs = q, k, v, indices, table, requests, lengths
+    assert_reference(run(inputs), inputs)
+
+
+@pytest.mark.parametrize(
     "heads,kv_heads,dim,strided",
     [
         (24, 1, 256, False),
         (20, 1, 256, False),
         (24, 2, 128, False),
         (12, 1, 256, True),
+        (8, 1, 256, False),
+        (8, 1, 256, True),
     ],
 )
 def test_head_groups_and_strides(heads, kv_heads, dim, strided):
@@ -135,8 +192,9 @@ def test_head_groups_and_strides(heads, kv_heads, dim, strided):
 
 
 @pytest.mark.parametrize("length", [0, 1, 3, 4, 5, 7, 8, 9, 2047, 2048, 2049])
-def test_visibility_and_invalid_rows(length):
-    inputs = make_inputs(tokens=4)
+@pytest.mark.parametrize("heads", [8, 12])
+def test_visibility_and_invalid_rows(length, heads):
+    inputs = make_inputs(tokens=4, heads=heads)
     inputs[6].fill_(length)
     inputs[5][0] = -1
     inputs[5][1] = inputs[4].shape[0]
@@ -146,18 +204,21 @@ def test_visibility_and_invalid_rows(length):
     assert_reference(result, inputs)
 
 
-def test_graph_replay_refreshes_metadata_and_partials():
-    inputs = make_inputs(tokens=8, width=2051)
+@pytest.mark.parametrize(
+    "heads,tokens,splits", [(12, 8, 64), (8, 8, None), (8, 32, None), (8, 128, None)]
+)
+def test_graph_replay_refreshes_metadata_and_partials(heads, tokens, splits):
+    inputs = make_inputs(tokens=tokens, heads=heads, width=2051)
     workspace = SparsePagedGQAWorkspace()
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         for _ in range(3):
-            run(inputs, kv_splits=64, workspace=workspace)
+            run(inputs, kv_splits=splits, workspace=workspace)
     torch.cuda.current_stream().wait_stream(stream)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
-        output = run(inputs, kv_splits=64, workspace=workspace)
+        output = run(inputs, kv_splits=splits, workspace=workspace)
     for iteration in range(4):
         for partials, maxima, sums, widths in workspace.buffers.values():
             partials.fill_(float("nan"))
@@ -168,9 +229,12 @@ def test_graph_replay_refreshes_metadata_and_partials():
         inputs[3].random_(0, inputs[4].shape[1])
         inputs[4].random_(0, inputs[1].shape[0])
         inputs[5].copy_(
-            torch.arange(8, device="cuda", dtype=torch.int32) // 4 + iteration % 3
+            torch.arange(tokens, device="cuda", dtype=torch.int32) // 4 % 3
+            + iteration % 3
         )
-        inputs[6].copy_(torch.arange(8, device="cuda", dtype=torch.int32) % 4 + 11996)
+        inputs[6].copy_(
+            torch.arange(tokens, device="cuda", dtype=torch.int32) % 4 + 11996
+        )
         inputs[3][0].fill_(-1)
         if iteration == 2:
             inputs[6].zero_()
