@@ -1,7 +1,8 @@
-"""Qwen4 TP2 sparse GQA microbenchmark with rotating paged KV selections.
+"""Qwen4 sparse GQA microbenchmark with rotating paged KV selections.
 
 The default covers verify batches 1..32 (four query rows per request). Use
 --tokens-per-request 1 for decode. Times include attention and split reduction.
+--tp-size selects TP1 (16Q/2KV), TP2 (8Q/1KV, default) or TP4 (4Q/1KV).
 --baseline-source can point to this module's pre-change sparse_attn_decode.py.
 Logical KV GB/s counts repeated selections; it is not a measured HBM counter.
 """
@@ -17,9 +18,16 @@ import torch
 from sglang.srt.layers.attention.qsa import sparse_attn_decode
 
 
-def make_case(batch, tokens_per_request, context, capacity, device):
+def load_source(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def make_case(batch, tokens_per_request, context, capacity, device, query_heads=8):
     rows = batch * tokens_per_request
-    q = torch.randn(rows, 8, 256, dtype=torch.bfloat16, device=device)
+    q = torch.randn(rows, query_heads, 256, dtype=torch.bfloat16, device=device)
     pages = torch.randperm(capacity // 64, device=device)[
         : batch * context // 64
     ].reshape(batch, -1)
@@ -57,11 +65,15 @@ def reference(case, keys, values):
     q, indices, table, requests, lengths = case
     valid = (indices >= 0) & (indices < lengths[:, None])
     slots = table[requests.long()[:, None], indices.clamp_min(0).long()]
-    k = keys[slots.long(), 0].float()
-    v = values[slots.long(), 0].float()
-    scores = torch.einsum("thd,tnd->thn", q.float(), k) * (256**-0.5)
-    probabilities = scores.masked_fill(~valid[:, None, :], float("-inf")).softmax(-1)
-    return torch.einsum("thn,tnd->thd", probabilities, v)
+    k = keys[slots.long()].float()
+    v = values[slots.long()].float()
+    kv_heads = keys.shape[1]
+    grouped_q = q.float().reshape(q.shape[0], kv_heads, -1, q.shape[2])
+    scores = torch.einsum("thgd,tnhd->thgn", grouped_q, k) * (256**-0.5)
+    probabilities = scores.masked_fill(
+        ~valid[:, None, None, :], float("-inf")
+    ).softmax(-1)
+    return torch.einsum("thgn,tnhd->thgd", probabilities, v).reshape_as(q)
 
 
 def capture(module, cases, keys, values):
@@ -105,6 +117,7 @@ def time_graph(graph, replays):
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tp-size", type=int, choices=(1, 2, 4), default=2)
     parser.add_argument(
         "--batch-sizes", type=int, nargs="+", default=list(range(1, 33))
     )
@@ -115,6 +128,7 @@ def main():
     parser.add_argument("--replays", type=int, default=40)
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--baseline-source", type=Path)
+    parser.add_argument("--candidate-source", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--profile-dir", type=Path)
     args = parser.parse_args()
@@ -132,25 +146,28 @@ def main():
     if torch.version.hip is None or not properties.gcnArchName.startswith("gfx942"):
         parser.error("this benchmark requires gfx942")
     torch.manual_seed(321)
-    modules = [("current", sparse_attn_decode)]
+    current = sparse_attn_decode
+    if args.candidate_source is not None:
+        current = load_source("qsa_candidate", args.candidate_source)
+    modules = [("current", current)]
     if args.baseline_source is not None:
-        spec = importlib.util.spec_from_file_location(
-            "qsa_baseline", args.baseline_source
-        )
-        baseline = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(baseline)
+        baseline = load_source("qsa_baseline", args.baseline_source)
         modules.insert(0, ("baseline", baseline))
 
-    capacity = int(args.kv_pool_gib * 1024**3 / (2 * 256 * 2)) // 64 * 64
+    query_heads = 16 // args.tp_size
+    kv_heads = max(1, 2 // args.tp_size)
+    capacity = int(args.kv_pool_gib * 1024**3 / (2 * kv_heads * 256 * 2)) // 64 * 64
     context = (args.context_length + 63) // 64 * 64
     if capacity < max(args.batch_sizes) * context:
         parser.error("increase --kv-pool-gib to hold the batch's full contexts")
-    keys = torch.randn(capacity, 1, 256, dtype=torch.bfloat16, device=device)
+    keys = torch.randn(capacity, kv_heads, 256, dtype=torch.bfloat16, device=device)
     values = torch.randn_like(keys)
     results = []
     for batch in args.batch_sizes:
         cases = [
-            make_case(batch, args.tokens_per_request, context, capacity, device)
+            make_case(
+                batch, args.tokens_per_request, context, capacity, device, query_heads
+            )
             for _ in range(args.rotations)
         ]
         expected = reference(cases[0], keys, values)
@@ -173,6 +190,9 @@ def main():
             latency = statistics.median(measurements)
             result = dict(
                 implementation=name,
+                tp_size=args.tp_size,
+                query_heads=query_heads,
+                kv_heads=kv_heads,
                 batch=batch,
                 tokens_per_request=args.tokens_per_request,
                 rows=rows,
@@ -181,7 +201,7 @@ def main():
                 rotations=args.rotations,
                 latency_us=latency,
                 samples_us=measurements,
-                logical_kv_gbs=selected * 256 * 2 * 2 / latency / 1000,
+                logical_kv_gbs=selected * kv_heads * 256 * 2 * 2 / latency / 1000,
             )
             results.append(result)
             print(json.dumps(result), flush=True)
@@ -197,7 +217,10 @@ def main():
                         capture_result[0].replay()
                     torch.cuda.synchronize()
                 profiler.export_chrome_trace(
-                    str(args.profile_dir / f"{name}-b{batch}-t{rows}.json")
+                    str(
+                        args.profile_dir
+                        / f"{name}-tp{args.tp_size}-b{batch}-t{rows}.json"
+                    )
                 )
         if args.output is not None:
             args.output.parent.mkdir(parents=True, exist_ok=True)

@@ -1,5 +1,6 @@
 """Correctness and automatic dispatch for the gfx942 QSA decode path."""
 
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -22,6 +23,8 @@ pytestmark = pytest.mark.skipif(
     or not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx942"),
     reason="MI300 BF16 paged QSA kernel",
 )
+
+QWEN4_HEAD_LAYOUTS = [(16, 2), (8, 1), (4, 1)]
 
 
 def make_inputs(
@@ -57,9 +60,15 @@ def make_inputs(
     return q, k, v, indices, table, requests, lengths
 
 
-def reference(q, k, v, indices, table, requests, lengths):
+def reference(q, k, v, indices, table, requests, lengths, *, round_scaled_query=False):
     """FP32 attention, including request/slot bounds and query visibility."""
     out = torch.zeros_like(q, dtype=torch.float32)
+    query = q.float()
+    scale = q.shape[2] ** -0.5
+    if round_scaled_query:
+        # The source kernel rounds Q after folding in the base-2 softmax scale.
+        query = (query * scale * math.log2(math.e)).to(q.dtype).float()
+        scale = 1 / math.log2(math.e)
     for row in range(q.shape[0]):
         req = int(requests[row])
         if req < 0 or req >= table.shape[0]:
@@ -74,7 +83,7 @@ def reference(q, k, v, indices, table, requests, lengths):
             continue
         keys = k[physical].float().repeat_interleave(q.shape[1] // k.shape[1], dim=1)
         values = v[physical].float().repeat_interleave(q.shape[1] // k.shape[1], dim=1)
-        scores = torch.einsum("hd,nhd->hn", q[row].float(), keys) * q.shape[2] ** -0.5
+        scores = torch.einsum("hd,nhd->hn", query[row], keys) * scale
         out[row] = torch.einsum("hn,nhd->hd", scores.softmax(-1), values)
     return out
 
@@ -83,8 +92,8 @@ def run(inputs, **kwargs):
     return qsa_sparse_paged_gqa(*inputs[:6], sequence_lengths=inputs[6], **kwargs)
 
 
-def assert_reference(actual, inputs):
-    expected = reference(*inputs)
+def assert_reference(actual, inputs, *, round_scaled_query=False):
+    expected = reference(*inputs, round_scaled_query=round_scaled_query)
     assert torch.isfinite(actual).all()
     # BF16 Q scaling / probabilities / output rounding in the source kernel.
     torch.testing.assert_close(actual.float(), expected, atol=3e-3, rtol=2e-2)
@@ -121,26 +130,30 @@ def test_sparse_paged_reference(tokens, width, splits):
 @pytest.mark.parametrize(
     "tokens", sorted({0, 129, *range(1, 33), *(4 * b for b in range(1, 33))})
 )
-def test_qwen4_tp2_decode_and_verify_rows(tokens):
-    inputs = make_inputs(tokens=tokens, heads=8)
+@pytest.mark.parametrize("heads,kv_heads", QWEN4_HEAD_LAYOUTS)
+def test_qwen4_decode_and_verify_rows(tokens, heads, kv_heads):
+    inputs = make_inputs(tokens=tokens, heads=heads, kv_heads=kv_heads)
     assert_reference(run(inputs), inputs)
 
 
 @pytest.mark.parametrize("splits", [1, 2, 4, 8, 16, 32, 64])
-def test_qwen4_tp2_explicit_splits(splits):
-    inputs = make_inputs(tokens=32, heads=8)
+@pytest.mark.parametrize("heads,kv_heads", QWEN4_HEAD_LAYOUTS)
+def test_qwen4_explicit_splits(splits, heads, kv_heads):
+    inputs = make_inputs(tokens=32, heads=heads, kv_heads=kv_heads)
     assert_reference(run(inputs, kv_splits=splits), inputs)
 
 
-def test_qwen4_tp2_int64_metadata():
-    inputs = list(make_inputs(tokens=32, heads=8))
+@pytest.mark.parametrize("heads,kv_heads", QWEN4_HEAD_LAYOUTS)
+def test_qwen4_int64_metadata(heads, kv_heads):
+    inputs = list(make_inputs(tokens=32, heads=heads, kv_heads=kv_heads))
     for index in (4, 5, 6):
         inputs[index] = inputs[index].to(torch.int64)
     inputs[4][:, 2] = 2**40  # Invalid physical slots must not wrap to a valid slot.
     assert_reference(run(inputs), inputs)
 
 
-def test_qwen4_tp2_other_cu_count_keeps_original_config(monkeypatch):
+@pytest.mark.parametrize("heads,kv_heads", QWEN4_HEAD_LAYOUTS)
+def test_qwen4_other_cu_count_keeps_original_config(monkeypatch, heads, kv_heads):
     from sglang.srt.layers.attention.qsa import sparse_attn_decode as module
 
     monkeypatch.setattr(module, "_device_info", lambda _: ("gfx942", 304))
@@ -149,21 +162,22 @@ def test_qwen4_tp2_other_cu_count_keeps_original_config(monkeypatch):
         pytest.fail("80-CU tuning selected on another gfx942 device")
 
     monkeypatch.setattr(module, "_qwen4_tp2_config", reject_tuned_config)
-    inputs = make_inputs(tokens=32, heads=8)
+    inputs = make_inputs(tokens=32, heads=heads, kv_heads=kv_heads)
     assert_reference(run(inputs), inputs)
 
 
-def test_qwen4_tp2_kv_offsets_beyond_four_gib():
+@pytest.mark.parametrize("heads,kv_heads", QWEN4_HEAD_LAYOUTS)
+def test_qwen4_kv_offsets_beyond_four_gib(heads, kv_heads):
     if torch.cuda.mem_get_info()[0] < 10 * 1024**3:
         pytest.skip("needs two KV buffers larger than 4 GiB")
     rows, context = 4, 128
-    first_slot = 2**32 // (256 * torch.bfloat16.itemsize)
-    shape = (first_slot + context, 1, 256)
+    first_slot = 2**32 // (kv_heads * 256 * torch.bfloat16.itemsize)
+    shape = (first_slot + context, kv_heads, 256)
     k = torch.empty(shape, dtype=torch.bfloat16, device="cuda")
     v = torch.empty_like(k)
     k[first_slot:].normal_()
     v[first_slot:].normal_()
-    q = torch.randn(rows, 8, 256, dtype=torch.bfloat16, device="cuda")
+    q = torch.randn(rows, heads, 256, dtype=torch.bfloat16, device="cuda")
     table = (first_slot + torch.arange(context, device="cuda")).int()[None, :]
     indices = torch.full((rows, 2051), -1, dtype=torch.int32, device="cuda")
     indices[:, :context] = torch.arange(context, device="cuda")
@@ -182,6 +196,8 @@ def test_qwen4_tp2_kv_offsets_beyond_four_gib():
         (12, 1, 256, True),
         (8, 1, 256, False),
         (8, 1, 256, True),
+        (16, 2, 256, True),
+        (4, 1, 256, True),
     ],
 )
 def test_head_groups_and_strides(heads, kv_heads, dim, strided):
@@ -192,23 +208,47 @@ def test_head_groups_and_strides(heads, kv_heads, dim, strided):
 
 
 @pytest.mark.parametrize("length", [0, 1, 3, 4, 5, 7, 8, 9, 2047, 2048, 2049])
-@pytest.mark.parametrize("heads", [8, 12])
-def test_visibility_and_invalid_rows(length, heads):
-    inputs = make_inputs(tokens=4, heads=heads)
+@pytest.mark.parametrize("heads,kv_heads", [*QWEN4_HEAD_LAYOUTS, (12, 1)])
+def test_visibility_and_invalid_rows(length, heads, kv_heads):
+    inputs = make_inputs(tokens=4, heads=heads, kv_heads=kv_heads)
     inputs[6].fill_(length)
     inputs[5][0] = -1
     inputs[5][1] = inputs[4].shape[0]
     inputs[3][2].fill_(-1)
     result = run(inputs, kv_splits=64)
     assert torch.count_nonzero(result[:3]) == 0
-    assert_reference(result, inputs)
+    # Isolate visibility from the pre-existing BF16 Q scaling error, which can
+    # dominate an almost-cancelled output when only two keys are visible.
+    assert_reference(result, inputs, round_scaled_query=True)
+
+
+def test_tp1_short_context_matches_original_path(monkeypatch):
+    from sglang.srt.layers.attention.qsa import sparse_attn_decode as module
+
+    inputs = make_inputs(tokens=4, heads=16, kv_heads=2)
+    inputs[6].fill_(4)
+    inputs[5][0] = -1
+    inputs[5][1] = inputs[4].shape[0]
+    inputs[3][2].fill_(-1)
+    actual = run(inputs, kv_splits=64)
+    # Force the generic path; this shape's explicit split/tile settings are
+    # identical on the two CU counts. No GPU hardware setting is changed.
+    monkeypatch.setattr(module, "_device_info", lambda _: ("gfx942", 304))
+    original = run(inputs, kv_splits=64)
+    torch.testing.assert_close(actual, original, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(
-    "heads,tokens,splits", [(12, 8, 64), (8, 8, None), (8, 32, None), (8, 128, None)]
+    "heads,kv_heads,tokens,splits",
+    [(12, 1, 8, 64)]
+    + [
+        (heads, kv_heads, rows, None)
+        for heads, kv_heads in QWEN4_HEAD_LAYOUTS
+        for rows in (8, 32, 128)
+    ],
 )
-def test_graph_replay_refreshes_metadata_and_partials(heads, tokens, splits):
-    inputs = make_inputs(tokens=tokens, heads=heads, width=2051)
+def test_graph_replay_refreshes_metadata_and_partials(heads, kv_heads, tokens, splits):
+    inputs = make_inputs(tokens=tokens, heads=heads, kv_heads=kv_heads, width=2051)
     workspace = SparsePagedGQAWorkspace()
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -243,10 +283,11 @@ def test_graph_replay_refreshes_metadata_and_partials(heads, tokens, splits):
         assert_reference(output, inputs)
 
 
-def test_backend_dispatch_uses_real_pool_and_mtp_rows(monkeypatch):
+@pytest.mark.parametrize("heads,kv_heads", [*QWEN4_HEAD_LAYOUTS, (12, 1)])
+def test_backend_dispatch_uses_real_pool_and_mtp_rows(monkeypatch, heads, kv_heads):
     from sglang.srt.layers.attention import qwen_sparse_attn_backend as module
 
-    inputs = make_inputs(tokens=8)
+    inputs = make_inputs(tokens=8, heads=heads, kv_heads=kv_heads)
     q, k, v, indices, table, requests, lengths = inputs
     pool = SimpleNamespace(get_key_buffer=lambda _: k, get_value_buffer=lambda _: v)
     backend = module.QwenSparseAttnBackend(
@@ -322,11 +363,14 @@ def test_mtp_heuristic_counts_query_rows():
 
 
 @pytest.mark.parametrize("supported", [True, False])
-def test_automatic_dispatch_and_fallback_outputs(monkeypatch, supported):
+@pytest.mark.parametrize("heads,kv_heads", [*QWEN4_HEAD_LAYOUTS, (12, 1)])
+def test_automatic_dispatch_and_fallback_outputs(
+    monkeypatch, supported, heads, kv_heads
+):
     from sglang.srt.layers.attention import qwen_sparse_attn_backend as module
     from sglang.srt.layers.attention.qsa import sparse_attn_decode
 
-    inputs = make_inputs(tokens=4)
+    inputs = make_inputs(tokens=4, heads=heads, kv_heads=kv_heads)
     q, k, v, indices, table, requests, lengths = inputs
     # Legacy assumes physical slots from the allocator are valid.
     table[:, 0] = 5

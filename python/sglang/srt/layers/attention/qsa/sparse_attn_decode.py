@@ -425,10 +425,10 @@ def qsa_sparse_paged_gqa(
     _, num_cu = _device_info(q.device)
     group_size = q.shape[1] // k_cache.shape[2]
     block_d = max(16, triton.next_power_of_2(q.shape[2]))
-    qwen4_tp2 = (
+    qwen4_tuned = (
         num_cu == 80
-        and q.shape[1:] == (8, 256)
-        and k_cache.shape[2] == 1
+        and q.shape[2] == 256
+        and (q.shape[1], k_cache.shape[2]) in ((16, 2), (8, 1), (4, 1))
         and logical_indices.shape[1] == 2051
         and q.shape[0] <= 128
     )
@@ -437,8 +437,13 @@ def qsa_sparse_paged_gqa(
         split_rows = q.shape[0]
         if split_rows <= 0:
             raise ValueError("num_decode_requests must be positive")
-        if qwen4_tp2:
-            kv_splits, *tuned_config = _qwen4_tp2_config(split_rows, num_cu)
+        if qwen4_tuned:
+            # A KV head adds another grid work item. Reuse the TP2 recipe at
+            # that effective row count, keeping TP2's settings unchanged.
+            kv_splits, *tuned_config = _qwen4_tp2_config(
+                split_rows * k_cache.shape[2], num_cu
+            )
+            tuned_config[-1] = group_size
         else:
             kv_splits = _kv_splits_heuristic(
                 split_rows, k_cache.shape[2], logical_indices.shape[1], num_cu
@@ -453,7 +458,7 @@ def qsa_sparse_paged_gqa(
     preload_width = triton.next_power_of_2(
         triton.cdiv(logical_indices.shape[1], kv_splits * block_n) * block_n
     )
-    prefetch_indices = qwen4_tp2 and preload_width <= 512
+    prefetch_indices = qwen4_tuned and preload_width <= 512
     num_head_groups = (group_size + sub_group - 1) // sub_group
     block_m = max(16, triton.next_power_of_2(sub_group))
     if logical_indices.shape[1] == 0 or 0 in block_table.shape or k_cache.shape[0] == 0:
