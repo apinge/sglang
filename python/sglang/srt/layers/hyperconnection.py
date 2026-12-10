@@ -6,6 +6,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
+from sglang.kernels.ops.gemm.hc_mix_decode import hc_mix_decode, hc_mix_decode_supported
+from sglang.srt.environ import envs
+
+_HC_MIX_DECODE = envs.SGLANG_HC_MIX_DECODE.get()
+_HC_MIX_DECODE_MAX_ROWS = envs.SGLANG_HC_MIX_DECODE_MAX_ROWS.get()
 
 
 class HyperConnectionConfig(msgspec.Struct, frozen=True):
@@ -334,6 +339,24 @@ class GatedResidual(HyperConnectionBase):
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
+        elif (
+            _HC_MIX_DECODE
+            and hyper_input_normed.shape[0] <= _HC_MIX_DECODE_MAX_ROWS
+            and hc_mix_decode_supported(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+            )
+        ):
+            mixed_input = hc_mix_decode(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+            )
         elif fused_hc_mix_supported(
             hyper_input_normed,
             self.input_mix_weight_down.weight,
