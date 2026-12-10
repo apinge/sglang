@@ -193,6 +193,29 @@ def _build_kernels(rank: int, world: int):
             )
         fgpu.barrier()
 
+    # Like wait_one, but the expected count is base[0] + offset: base lives on the
+    # device, so a captured launch stays valid on every graph replay.
+    @flyc.kernel(known_block_size=[_WAVE, 1, 1])
+    def wait_one_rel(dev_comm: Int64, base: Int64, offset: Int32, src_rank: Int32):
+        tid = fx.thread_idx.x
+        sdma = cco.DevComm(dev_comm).sdma()
+        if tid == src_rank:
+            expected = fx.Int32(load_u32_system(signal_ptr(fx.Int64(base)))) + offset
+            spin_until(signal_ptr(fx.Int64(sdma.signal_slot(tid, 0))), expected)
+        fgpu.barrier()
+
+    @flyc.jit
+    def wait_one_rel_run(
+        dev_comm: Int64,
+        base: Int64,
+        offset: Int32,
+        src_rank: Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        wait_one_rel(dev_comm, base, offset, src_rank).launch(
+            grid=(1, 1, 1), block=[_WAVE, 1, 1], stream=stream
+        )
+
     @flyc.jit
     def wait_one_run(
         dev_comm: Int64,
@@ -204,7 +227,15 @@ def _build_kernels(rank: int, world: int):
             grid=(1, 1, 1), block=[_WAVE, 1, 1], stream=stream
         )
 
-    return flyc, fx, push_all_run, push_one_run, wait_all_run, wait_one_run
+    return (
+        flyc,
+        fx,
+        push_all_run,
+        push_one_run,
+        wait_all_run,
+        wait_one_run,
+        wait_one_rel_run,
+    )
 
 
 class MoriSdmaHub:
@@ -250,9 +281,11 @@ class MoriSdmaHub:
             self._push_one_jit,
             self._wait_all_jit,
             self._wait_one_jit,
+            self._wait_one_rel_jit,
         ) = _build_kernels(self.rank, self.world)
         self._compiled = {}
         self.received = 0
+        self._base: Optional[torch.Tensor] = None
 
     def _launch(self, name, jit_fn, *args) -> None:
         stream = self._fx.Stream(torch.cuda.current_stream())
@@ -295,6 +328,25 @@ class MoriSdmaHub:
             self._launch(
                 "wait_one", self._wait_one_jit, self._dev_comm.ptr, expected, only
             )
+
+    @property
+    def base(self) -> torch.Tensor:
+        """Puts landed before the current forward, for wait_relative; its owner
+        advances it on the stream so graph replays keep counting."""
+        if self._base is None:
+            self._base = torch.zeros(1, dtype=torch.int32, device=self.device)
+        return self._base
+
+    def wait_relative(self, *, offset: int, only: int) -> None:
+        """Wait until peer `only` has base[0] + offset puts landed here."""
+        self._launch(
+            "wait_one_rel",
+            self._wait_one_rel_jit,
+            self._dev_comm.ptr,
+            self.base.data_ptr(),
+            offset,
+            only,
+        )
 
 
 _HUB: Optional[MoriSdmaHub] = None
