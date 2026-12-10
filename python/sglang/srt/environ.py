@@ -1220,6 +1220,8 @@ class Envs:
     SGLANG_HC_MIX_DECODE_MAX_ROWS = EnvInt(128)
     # One Triton launch for Qwen4's K/V FP4 fake quant instead of ~40 torch ops.
     SGLANG_KV_FP4_FUSED = EnvBool(False)
+    # gfx942: pick aiter MoE sorting backend by token count (Triton/FlyDSL/opus).
+    SGLANG_AITER_MOE_SORT_DISPATCH_GFX942 = EnvBool(False)
     # Route M<=32 bf16 lm_head GEMMs on gfx942 to the Triton skinny GEMV
     # instead of hipBLASLt.
     SGLANG_ENABLE_ROCM_LM_HEAD_GEMV = EnvBool(True)
