@@ -35,6 +35,11 @@ from sglang.srt.layers.pooler import EmbeddingPoolerOutput
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     build_eager_registry,
 )
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.model_executor.forward_batch_deepseek_mha_mixin import (
     create_chunked_prefix_cache_kv_indices,
 )
@@ -344,6 +349,12 @@ class EagerRunner(BaseRunner):
                 and pcg_runner is not None
                 and not isinstance(pcg_runner, EagerRunner)
                 and not cp_active
+                # Breakable graphs compile nothing, so a model may opt out of the
+                # PCG context and keep its eager-only fused paths.
+                and not (
+                    getattr(model_runner.model, "plain_eager_prefill_fallback", False)
+                    and check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+                )
             ):
                 # HIP PCG eager fallback: enter the PCG context so Dynamo guards
                 # and PCG-specific MoE/attention paths stay consistent.
