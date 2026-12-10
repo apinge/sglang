@@ -670,7 +670,20 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         from sglang.srt.layers.radix_linear_attention import (
             get_tc_piecewise_forward_context,
         )
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+            is_in_breakable_cuda_graph,
+        )
 
+        if is_in_breakable_cuda_graph():
+            # The graph's linear-attention break checks the live batch and falls back
+            # to the split + conv path, which needs a fused unpack ratio. Measured at TP2.
+            backend = self._gdn_attn_backend()
+            return (
+                _is_tp2()
+                and self.num_v_heads // self.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
+                and backend is not None
+                and backend.supports_flydsl_prefill_front(self.attn)
+            )
         if get_tc_piecewise_forward_context() is not None:
             return False
         real = forward_batch.global_num_token_non_padded_cpu
