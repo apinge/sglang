@@ -297,6 +297,12 @@ def _gdn_front_with_output_impl(
     )
 
 
+def _gdn_front_capture_stub(
+    qkvz: torch.Tensor, ba: torch.Tensor, output: torch.Tensor, layer_id: int
+) -> None:
+    output.zero_()
+
+
 bcg_gdn_front_with_output = eager_on_graph(
-    True, capture_stub=lambda qkvz, ba, output, layer_id: output.zero_()
+    True, capture_stub=_gdn_front_capture_stub
 )(_gdn_front_with_output_impl)
