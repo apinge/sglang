@@ -176,6 +176,12 @@ _GDN_FUSED_QKVZBA_RATIOS = (
     (1, 2, 4, 8) if _use_aiter else (1, 2, 3, 4) if _is_cuda else (1, 2, 4)
 )
 
+
+def _is_tp2() -> bool:
+    par = get_parallel()
+    return par.tp_size == 2 and par.attn_tp_size == 2
+
+
 cached_get_processor = lru_cache(get_processor)
 
 
@@ -1677,6 +1683,10 @@ QWEN3_5_KV_SCALE_MAPPER = WeightsMapper(
 class Qwen3_5ForCausalLM(nn.Module):
     """Qwen3.5 Model with support for dense variant."""
 
+    # At TP2, a breakable prefill graph's eager fallback keeps the eager-only fused
+    # paths (e.g. the FlyDSL GDN prefill front); see EagerRunner.
+    plain_eager_prefill_fallback = property(lambda self: _is_tp2())
+
     decoder_layer_types = ALL_DECODER_LAYER_TYPES
 
     packed_modules_mapping = {
@@ -2358,6 +2368,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
 
 
 class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
+    plain_eager_prefill_fallback = Qwen3_5ForCausalLM.plain_eager_prefill_fallback
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
 
@@ -2521,6 +2532,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
 class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
     """Qwen3.5 MoE Vision-Language Model."""
 
+    plain_eager_prefill_fallback = Qwen3_5ForCausalLM.plain_eager_prefill_fallback
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
 

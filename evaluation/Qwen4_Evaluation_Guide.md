@@ -173,6 +173,8 @@ Qwen3.8 below; without mori the all-reduce runs, with a warning; `SGLANG_QWEN4_S
 and selects the FlyDSL GDN decode (`--linear-attn-decode-backend aiter`).
 In decode it fuses each layer-boundary all-reduce with the residual add and RMSNorm into one aiter kernel
 (`--enable-aiter-allreduce-fusion --disable-aiter-allreduce-fusion-in-prefill`); prefill keeps the SDMA path.
+Prefills up to 10240 tokens replay a breakable prefill CUDA graph (`--cuda-graph-backend-prefill breakable
+--cuda-graph-max-bs-prefill 10240`).
 
 
 
