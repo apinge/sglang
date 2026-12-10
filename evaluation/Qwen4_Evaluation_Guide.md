@@ -174,8 +174,9 @@ and selects the FlyDSL GDN decode (`--linear-attn-decode-backend aiter`).
 In decode it fuses each layer-boundary all-reduce with the residual add and RMSNorm into one aiter kernel
 (`--enable-aiter-allreduce-fusion --disable-aiter-allreduce-fusion-in-prefill`); prefill keeps the SDMA path.
 Prefills up to 10240 tokens replay a breakable prefill CUDA graph (`--cuda-graph-backend-prefill breakable
---cuda-graph-max-bs-prefill 10240`). Inside the graph the GDN layers keep the FlyDSL prefill front end
-(conv + split + q/k L2 norm in one kernel) in their eager break.
+--cuda-graph-max-bs-prefill 10240`). From 3072 tokens the graph runs the SDMA overlap in two row chunks; larger
+prefills run it eagerly (2 chunks, 4 from 16384 tokens). Inside the graph the GDN layers keep the FlyDSL prefill
+front end (conv + split + q/k L2 norm in one kernel) in their eager break.
 
 
 
