@@ -1218,6 +1218,8 @@ class Envs:
     # ROCm three-kernel Triton HC mix (hc=4, lowrank=256) for up to 128 rows.
     SGLANG_HC_MIX_DECODE = EnvBool(False)
     SGLANG_HC_MIX_DECODE_MAX_ROWS = EnvInt(128)
+    # One Triton launch for Qwen4's K/V FP4 fake quant instead of ~40 torch ops.
+    SGLANG_KV_FP4_FUSED = EnvBool(False)
     # Route M<=32 bf16 lm_head GEMMs on gfx942 to the Triton skinny GEMV
     # instead of hipBLASLt.
     SGLANG_ENABLE_ROCM_LM_HEAD_GEMV = EnvBool(True)
