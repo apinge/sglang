@@ -65,6 +65,15 @@ class GDNFlyDSLPrefillInput(NamedTuple):
     def shape(self):  # RadixLinearAttention inspects mixed_qkv.shape[0]
         return self.qkvz.shape
 
+    # RadixLinearAttention also sizes its output from mixed_qkv.
+    @property
+    def dtype(self):
+        return self.qkvz.dtype
+
+    @property
+    def device(self):
+        return self.qkvz.device
+
 
 _fused_decode_proj_conv_fallback_logged = False
 _fused_decode_proj_conv_layers_logged: set[int] = set()
@@ -781,11 +790,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
         )
 
     def supports_flydsl_prefill_front(
-        self, layer: RadixLinearAttention, forward_batch: ForwardBatch
+        self, layer: RadixLinearAttention, forward_batch: Optional[ForwardBatch] = None
     ) -> bool:
-        """Per-batch gate for GDNFlyDSLPrefillInput (static parts cached per layer)."""
+        """Per-batch gate for GDNFlyDSLPrefillInput (static parts cached per layer);
+        without a batch, only the static parts."""
         if flydsl_gdn_prefill_op() is None or not self._flydsl_layer_ok(layer):
             return False
+        if forward_batch is None:
+            return True
         fm = self.forward_metadata
         if (
             fm is None
