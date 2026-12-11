@@ -32,7 +32,7 @@ RUN git init /ci/pyhip && \
     git -C /ci/pyhip submodule update --init --recursive
 RUN git init /ci/client && \
     git -C /ci/client remote add origin https://github.com/apinge/sglang.git && \
-    git -C /ci/client fetch --depth=1 origin fc6ddbbf7aac80167ea04cc00bf200af8adf2b85 && \
+    git -C /ci/client fetch --depth=1 origin e41e8cf0a07b9e2759806ce9f6a060ef50abe656 && \
     git -C /ci/client checkout --detach FETCH_HEAD
 
 ARG SGLANG_SOURCE=.

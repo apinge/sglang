@@ -174,6 +174,11 @@ class TemplateManager:
                     logger.info(
                         f"Using default HuggingFace chat template with detected content format: {self._jinja_template_content_format}"
                     )
+                elif type(tokenizer_manager.tokenizer).__name__ == "Qwen4Tokenizer":
+                    # Qwen4 renders structured parts in Python, without Jinja.
+                    # Flattening to text would silently discard image/video inputs.
+                    self._jinja_template_content_format = "openai"
+                    logger.info("Using Qwen4 Python chat renderer with OpenAI parts")
                 else:
                     # Default to string content format if no template was found
                     self._jinja_template_content_format = "string"

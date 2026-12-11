@@ -1,4 +1,4 @@
-# Qwen3.5 & Qwen3.8 PTPC Model Evaluation Guide
+# Qwen3.5, Qwen3.8 & Qwen4 Model Evaluation Guide
 
 ## Target Model
 
@@ -17,7 +17,9 @@ Qwen3.8 + MTP
 
 - [sammysun0711/Qwen3.8-Flash-Next-PTPC-FP8-PLE-BF16](https://huggingface.co/sammysun0711/Qwen3.8-Flash-Next-PTPC-FP8-PLE-BF16)
 
+Qwen4 35B + MTP
 
+- TP1/TP2/TP4: [yinfeliu/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16](https://huggingface.co/yinfeliu/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16)
 
 ## Set Environment
 
@@ -64,15 +66,91 @@ Qwen3.8 + MTP
    rm -rf python/pyproject.toml && mv python/pyproject_other.toml python/pyproject.toml
    SGLANG_BUILD_RUST_EXTS=none pip install -e "python[all_hip]"
   ```
+5. Install ATOM (only for ATOM evaluation):
+
+   Reuse the production environment prepared above. Clone the compatibility branch into a new
+   `/opt/ATOM` directory. If that directory already exists, verify its branch/commit and preserve
+   local changes instead of cloning over it.
+
+   ```bash
+   cd /opt
+   git clone --single-branch --branch compat/qwen38-sglang-production-aiter \
+     https://github.com/apinge/ATOM.git /opt/ATOM
+   ```
+
+   Install only ATOM itself with the same system Python used to launch SGLang:
+
+   ```bash
+   cd /opt/ATOM
+   ATOM_MESH_BUILD=0 python -m pip install --no-deps --no-build-isolation -e .
+   ```
+
+   This uses the existing build tools (`setuptools` with `editable_wheel` support, `wheel`, and
+   `setuptools-scm`; the current environment has versions 81.0.0, 0.47.0, and 10.2.1 respectively).
+   `--no-deps` preserves the production dependencies, and `--no-build-isolation` reuses these
+   build tools. Keep both flags: this ATOM branch declares Transformers 5.16.1, while the tested
+   production environment uses 5.12.1. `ATOM_MESH_BUILD=0` skips the Rust mesh build, which is not
+   needed for this SGLang plugin launch. No venv or rebuild of Torch, SGLang, or AITER is required
+   for this installation; kernels may still JIT-compile on first use.
+
+   Check that the SGLang plugin entry point is installed without loading it:
+
+   ```bash
+   python - <<'PY'
+   from importlib.metadata import entry_points
+
+   plugin = next(p for p in entry_points(group="sglang.srt.plugins") if p.name == "atom_sglang")
+   assert plugin.value == "atom.plugin.sglang.register:register_plugin"
+   print("ATOM plugin:", plugin.value)
+   PY
+   ```
+
+   Before starting any pure SGLang evaluation in this shared environment, apply the three
+   isolation settings in [ATOM Qwen3.8 and Native SGLang](#atom-qwen38-and-native-sglang) below.
+
+
+## ATOM Qwen3.8 and Native SGLang
+
+The final ATOM evaluation uses the
+[apinge/ATOM `compat/qwen38-sglang-production-aiter` branch](https://github.com/apinge/ATOM/tree/compat/qwen38-sglang-production-aiter).
+It shares the existing production SGLang/AITER environment and system Python; no venv is required.
+
+Launch Qwen3.8 + MTP with
+[`evaluation/launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh`](launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh):
+
+```bash
+cd /opt/sglang
+bash evaluation/launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh
+```
+
+This launcher explicitly selects `SGLANG_PLUGINS=atom_sglang` and sets both external model and
+multimodal processor packages to `atom.plugin.sglang.models`.
+
+For **pure SGLang** evaluation, including Qwen3.5 and Qwen3.8, add the following to each native
+launch script **before any Python process starts**, including preflight checks:
+
+```bash
+export SGLANG_PLUGINS=none
+unset SGLANG_EXTERNAL_MODEL_PACKAGE
+unset SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE
+```
+
+In the current SGLang version, an unset or empty `SGLANG_PLUGINS` loads all installed plugins,
+including a globally installed ATOM plugin. Clearing only the two external package variables
+does not prevent ATOM from applying runtime patches. `none` is a non-matching plugin allowlist
+in this environment and prevents that automatic loading. Run the launchers with `bash` rather
+than `source` so their settings stay within their own processes.
 
 
 ## Tokenizer
 
-- Qwen3.5 and Qwen3.8 launch scripts select `--tokenizer-backend fastokens`.
+- Native SGLang Qwen3.5 and Qwen3.8 launch scripts select `--tokenizer-backend fastokens`.
   The HIP dependencies in `python/pyproject_other.toml` install Fastokens 0.3.6.
 - Qwen3.8 base, MTP, and R-Fork CI cases share the TP2/TP4/TP8 launcher.
   The TP1 and long-context launchers also select Fastokens; R-Fork wrappers
   inherit it from the shared launcher.
+- Qwen4 uses the checkpoint's native Hugging Face tokenizer and processor.
+  Keep the model root as the tokenizer path for multimodal requests.
 
 
 
@@ -253,6 +331,68 @@ python3 -m sglang.benchmark.serving \
   --cache-report
 ```
 
+
+## Qwen4 35B Evaluation
+
+Target model: [yinfeliu/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16](https://huggingface.co/yinfeliu/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16).
+
+Run from `evaluation/`. TP1/TP2/TP4 use the same launcher, model path
+`/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16`, port `7080` and served model name `Qwen4-35B-A3B`.
+The defaults are TP2, EAGLE MTP 3/1/4 and 256K context, with SDMA and KV FP4 round-trip disabled.
+Weights remain PTPC FP8 and the KV cache uses BF16.
+Run one configuration at a time; override `MODEL_PATH` or `PORT` as needed.
+Console output is also saved under `evaluation/logs/`, with TP, MTP and a UTC timestamp in the filename.
+Set `LOG_FILE=/path/to/server.log` to choose another log file.
+
+### Launch server
+
+```bash
+# TP1 + MTP
+TP_SIZE=1 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
+
+# TP2 + MTP (default)
+TP_SIZE=2 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
+
+# TP2 target-only
+TP_SIZE=2 MTP=0 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
+
+# TP4 + MTP
+TP_SIZE=4 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
+```
+
+To re-enable KV FP4 round-trip for comparison, append the model-config override:
+
+```bash
+TP_SIZE=2 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh \
+  --json-model-override-args '{"text_config":{"kv_fp4_quant":true}}'
+```
+
+### Run benchmark
+
+Use the same workload for TP1/TP2/TP4: 8,000 input tokens, 500 output tokens,
+128 requests at concurrency 8, with 10 warmup requests.
+
+```bash
+BENCH_MODEL=/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16 \
+BENCH_SERVED_MODEL=Qwen4-35B-A3B BENCH_PORT=7080 \
+INPUT_TOKENS=8000 OUTPUT_TOKENS=500 MAX_CONCURRENCY=8 \
+NUM_PROMPTS=128 WARMUP_REQUESTS=10 DATASET_NAME=random \
+bash run_qwen35_pure_text_bench.sh
+```
+
+### Run GSM8K
+
+Use the shared evaluator for all TP sizes; defaults are 200 questions, 5-shot and temperature 0.
+Use a fresh result directory for each run. If the server's `PORT` is overridden,
+set `BENCH_PORT` to the same value for both benchmark and GSM8K.
+
+```bash
+PYTHONPATH=/opt/sglang/python:/opt/aiter \
+HIP_VISIBLE_DEVICES=4,5 CUDA_VISIBLE_DEVICES=4,5 \
+BENCH_PORT=7080 BENCH_SERVED_MODEL=Qwen4-35B-A3B \
+GSM8K_OUTPUT_DIR="gsm8k-qwen4-$(date -u +%Y%m%dT%H%M%SZ)" \
+bash run_gsm8k.sh
+```
 
 <details>
 <summary>Qwen 3.5 & Qwen 3.8 CI Overview</summary>
