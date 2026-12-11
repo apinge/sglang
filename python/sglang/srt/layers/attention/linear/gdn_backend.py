@@ -794,7 +794,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
             or fm.aiter_gdn_prefill_metadata is None
             # forward_extend handles these before the conv; the front end does not.
             or self.mis_metadata is not None
-            or fm.has_mamba_track_mask
             or forward_batch.extend_seq_lens_cpu is None
         ):
             return False
@@ -817,6 +816,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
         conv_states, ssm_states = layer_cache.conv[0], layer_cache.temporal
         qkvz, ba = payload.qkvz, payload.ba
         hv = layer.num_v_heads
+        if fm.has_mamba_track_mask:
+            # Same conv windows as forward_extend: qkvz starts with the conv input [q | k | v].
+            conv_states[fm.conv_states_mask_indices] = qkvz[
+                fm.track_conv_indices, : layer.q_dim + layer.k_dim + layer.v_dim
+            ].transpose(1, 2)
         q, k, v = flydsl_gdn_prefill_op()(
             qkvz,
             layer.conv_weights,
@@ -829,7 +833,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             max(forward_batch.extend_seq_lens_cpu),
         )
         g, beta = fused_gdn_gating(layer.A_log, ba[:, hv:], ba[:, :hv], layer.dt_bias)
-        core_attn_out, _, _ = self.kernel_dispatcher.extend(
+        core_attn_out, _, h = self.kernel_dispatcher.extend(
             q=q,
             k=k,
             v=v,
@@ -845,6 +849,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             output=kwargs.get("linear_attn_output"),
             qk_l2normed=True,
         )
+        if fm.has_mamba_track_mask:
+            self._track_mamba_state_extend(forward_batch, h, ssm_states, fm)
         return core_attn_out
 
     def forward_decode(
