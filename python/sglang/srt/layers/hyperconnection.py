@@ -259,7 +259,9 @@ class GatedResidual(HyperConnectionBase):
             raise ValueError("GR checkpoint weight shape mismatch")
         param.copy_(loaded_weight)
 
-    def mix(self, hyper_input: torch.Tensor):
+    def mix(
+        self, hyper_input: torch.Tensor, *, normalized: Optional[torch.Tensor] = None
+    ):
         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
         if hyper_input.shape[0] == 0:
             mixed_input = hyper_input.new_empty(
@@ -267,7 +269,9 @@ class GatedResidual(HyperConnectionBase):
             )
             return mixed_input, (hyper_input, hyper_input)
 
-        if self.config.hc_per_branch_norm:
+        if normalized is not None:
+            hyper_input_normed = normalized
+        elif self.config.hc_per_branch_norm:
             hyper_input_normed = self.hc_norm(hyper_input)
         else:
             hyper_input_normed = self.hc_norm(
@@ -386,6 +390,44 @@ class GatedResidual(HyperConnectionBase):
             self.hidden_size,
             out=out[rows],
         )
+
+    def combine_and_normalize(
+        self,
+        block_output: torch.Tensor,
+        residuals,
+        next_norm: GroupedGemmaRMSNorm,
+    ):
+        """Fuse the next HC norm only where no PLE/residual update intervenes."""
+        from sglang.srt.layers.hc_triton import (
+            hc_combine_norm,
+            hc_combine_norm_supported,
+        )
+
+        hyper_input, hyper_input_normed = residuals
+        if (
+            torch.version.hip is not None
+            and block_output.is_cuda
+            and next_norm.group_size == self.hidden_size
+            # MI308X: 3.5-4.5 us at 1-32 rows versus 7.5-8.5 us separately.
+            # At 128+ rows the existing combine and norm are faster.
+            and 0 < hyper_input.shape[0] <= 32
+            and self.block_inject_weight.weight.dtype == block_output.dtype
+            and next_norm.weight.dtype == block_output.dtype
+            and hc_combine_norm_supported(
+                block_output, hyper_input, hyper_input_normed, self.hidden_size
+            )
+        ):
+            return hc_combine_norm(
+                block_output,
+                hyper_input,
+                hyper_input_normed,
+                self.block_inject_weight.weight,
+                next_norm.weight,
+                next_norm.variance_epsilon,
+                self.hc_count,
+                self.hidden_size,
+            )
+        return self.combine(block_output, residuals), None
 
     def combine(self, block_output: torch.Tensor, residuals) -> torch.Tensor:
         hyper_input, hyper_input_normed = residuals

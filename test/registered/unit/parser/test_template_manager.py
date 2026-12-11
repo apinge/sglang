@@ -59,6 +59,49 @@ def _glm53_template(concat):
     )
 
 
+class TestQwen4PythonTemplate(CustomTestCase):
+    def test_python_renderer_keeps_media_parts_without_jinja(self):
+        from sglang.srt.parser.jinja_template_utils import (
+            process_content_for_template_format,
+        )
+        from sglang.srt.parser.template_manager import TemplateManager
+
+        tokenizer_cls = type("Qwen4Tokenizer", (_DummyTokenizer,), {})
+        manager = TemplateManager()
+        with patch.object(manager, "_resolve_hf_chat_template", return_value=None):
+            manager.load_chat_template(
+                SimpleNamespace(tokenizer=tokenizer_cls([])), None, "/models/custom"
+            )
+        self.assertEqual(manager.jinja_template_content_format, "openai")
+        images = []
+        message = process_content_for_template_format(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "image.png"}},
+                    {"type": "text", "text": "Describe this."},
+                ],
+            },
+            manager.jinja_template_content_format,
+            images,
+            [],
+            [],
+            [],
+        )
+        self.assertEqual(len(images), 1)
+        self.assertEqual(message["content"][0], {"type": "image"})
+
+    def test_other_tokenizers_keep_string_fallback(self):
+        from sglang.srt.parser.template_manager import TemplateManager
+
+        manager = TemplateManager()
+        with patch.object(manager, "_resolve_hf_chat_template", return_value=None):
+            manager.load_chat_template(
+                SimpleNamespace(tokenizer=_DummyTokenizer([])), None, "/models/custom"
+            )
+        self.assertEqual(manager.jinja_template_content_format, "string")
+
+
 class TestTemplateManagerReasoningDetection(CustomTestCase):
     def _detect(self, template, vocab):
         force, config = detect_reasoning_pattern(template)
