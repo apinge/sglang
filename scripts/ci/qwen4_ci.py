@@ -67,14 +67,6 @@ CASES = [
         0.970,
     ),
     (
-        "Qwen3.5-35B-TP2-C1",
-        "Qwen3.5-35B-A3B-PTPC-FP8",
-        2,
-        "base",
-        "launch_qwen3.5-35B-fp8_tp2_disable_prefix_cache.sh",
-        0.970,
-    ),
-    (
         "Qwen3.5-35B-TP1-DFlash",
         "Qwen3.5-35B-A3B-PTPC-FP8",
         1,

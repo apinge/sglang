@@ -32,7 +32,7 @@ def accuracy_result(tmp_path, score=0.97, examples=200):
 
 @pytest.mark.parametrize(
     "case,minimum_count",
-    zip(ci.CASES, (191, 192, 191, 189, 189, 189, 193, 192)),
+    zip(ci.CASES, (191, 192, 191, 189, 189, 193, 192)),
     ids=[case[0] for case in ci.CASES],
 )
 def test_accuracy_gate_preserves_each_baseline_and_rejects_the_next_lower_count(
@@ -486,7 +486,6 @@ def test_case_runs_multimodal_after_text_phases_and_gates_failure(
     [
         ("Qwen3.5-35B-TP2-Base", False, 256, 8),
         ("Qwen3.5-35B-TP2-Base", True, 2, 1),
-        ("Qwen3.5-35B-TP2-C1", False, 128, 1),
         ("Qwen3.5-397B-TP8-Base", False, 128, 1),
     ],
 )
