@@ -30,6 +30,7 @@ from sglang.srt.utils import (
     is_npu,
     next_power_of_2,
 )
+from sglang.srt.utils.common import is_gfx942_supported
 
 _is_npu = is_npu()
 _use_cpu = is_cpu() and cpu_has_amx_support()
@@ -326,6 +327,160 @@ if _is_npu:
     from sgl_kernel_npu.fla.layernorm_gated import layer_norm_fwd_npu as _layer_norm_fwd
 
 
+# gfx942 fast path for the GDN output gate (rms, norm_before_gate, sigmoid, N=128, bf16),
+# bit-identical to _layer_norm_fwd_1pass_kernel, which is VALU-bound on this config.
+_FAST_GATE_ROWS = 8
+
+
+@triton.jit
+def _exp2_raw(x):
+    # s_nop: gfx940 trans-forwarding hazard, not tracked by LLVM across inline asm.
+    return tl.inline_asm_elementwise(
+        asm="v_exp_f32 $0, $1\ns_nop 0",
+        constraints="=v,v",
+        args=[x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _rcp_raw(x):
+    return tl.inline_asm_elementwise(
+        asm="v_rcp_f32 $0, $1\ns_nop 0",
+        constraints="=v,v",
+        args=[x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _bf16_rne_no_nan(x):
+    # x.to(bf16) for non-NaN inputs: RNE carry add, high halves packed by one v_perm.
+    c_7fff = tl.full(x.shape, 0x7FFF, tl.uint32)
+    c_sel = tl.full(x.shape, 0x07060302, tl.uint32)
+    y, _ = tl.inline_asm_elementwise(
+        asm="""
+        v_bfe_u32 $1, $3, 16, 1
+        v_bfe_u32 $2, $4, 16, 1
+        v_add3_u32 $1, $3, $1, $5
+        v_add3_u32 $2, $4, $2, $5
+        v_perm_b32 $0, $2, $1, $7
+        """,
+        constraints="=v,=&v,=&v,v,v,s,s,s,s",
+        args=[x, c_7fff, c_sel],
+        dtype=(tl.bfloat16, tl.uint32),
+        is_pure=True,
+        pack=2,
+    )
+    return y
+
+
+@triton.jit
+def _gated_rms_norm_sigmoid_fwd_kernel(
+    X,
+    Y,
+    W,
+    Z,
+    stride_x_row,
+    stride_y_row,
+    stride_z_row,
+    stride_z_token,
+    stride_z_head,
+    M,
+    eps,
+    N: tl.constexpr,
+    ROWS: tl.constexpr,
+    Z_IS_3D: tl.constexpr,
+    Z_HEADS: tl.constexpr,
+):
+    # Same row layout as _layer_norm_fwd_1pass_kernel (16 lanes x 8 elements): same sum order.
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    cols = tl.arange(0, N)
+    rmask = rows[:, None] < M
+    rows64 = rows.to(tl.int64)
+    if Z_IS_3D:
+        z_off = (rows // Z_HEADS).to(tl.int64) * stride_z_token + (
+            rows % Z_HEADS
+        ) * stride_z_head
+    else:
+        z_off = rows64 * stride_z_row
+    x = tl.load(X + rows64[:, None] * stride_x_row + cols[None, :], mask=rmask, other=0.0)
+    z = tl.load(Z + z_off[:, None] + cols[None, :], mask=rmask, other=0.0)
+    x = x.to(tl.float32)
+    z = z.to(tl.float32)
+    w = tl.load(W + cols).to(tl.float32)
+    var = tl.sum(x * x, axis=1) / N
+    rstd = tl.rsqrt(var + eps)
+    t = x * rstd[:, None] * w[None, :]
+    # exp(-z) as the original lowers it, minus the denormal-output fix (1 + e rounds to 1 there).
+    d = 1.0 + _exp2_raw(z * -1.4426950408889634)
+    # LLVM's IEEE 1/d without div_scale/div_fmas/div_fixup, identities for d in [1, 2^126].
+    r = _rcp_raw(d)
+    r = tl.fma(tl.fma(-d, r, 1.0), r, r)
+    s = tl.fma(tl.fma(-d, r, 1.0), r, r)
+    s = tl.fma(tl.fma(-d, s, 1.0), r, s)
+    y_ptrs = Y + rows64[:, None] * stride_y_row + cols[None, :]
+    # Fast path also needs NaN-free y (finite x rows and w) for the NaN-free bf16 rounding.
+    d_max = tl.max(tl.max(d.to(tl.uint32, bitcast=True), axis=1), axis=0)
+    var_max = tl.max(var.to(tl.uint32, bitcast=True), axis=0)
+    w_bad = tl.max(((tl.abs(w) == float("inf")) | (w != w)).to(tl.int32), axis=0)
+    if (d_max > 0x7E800000) | (var_max >= 0x7F800000) | (w_bad != 0):
+        y = t * (1.0 / d)
+        tl.store(y_ptrs, y.to(Y.dtype.element_ty), mask=rmask)
+    else:
+        tl.store(y_ptrs, _bf16_rne_no_nan(t * s), mask=rmask)
+
+
+def _use_fast_sigmoid_gate(x, weight, bias, z, group_size, norm_before_gate, is_rms_norm, activation):
+    # The original's sum order matches only at its MAX_ROWS_PER_BLOCK tile (not small decode M).
+    return (
+        is_rms_norm
+        and norm_before_gate
+        and activation == "sigmoid"
+        and bias is None
+        and z is not None
+        and x.shape[-1] == 128
+        and group_size in (None, x.shape[-1])
+        and x.dtype == torch.bfloat16
+        and z.dtype == torch.bfloat16
+        and weight.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and x.is_cuda
+        and is_gfx942_supported()
+        and calc_rows_per_block(x.shape[0], x.device) == MAX_ROWS_PER_BLOCK
+    )
+
+
+def _gated_rms_norm_sigmoid_fwd(x, weight, eps, z):
+    M, N = x.shape
+    out = torch.empty_like(x)
+    assert out.stride(-1) == 1
+    z_is_3d = z.ndim == 3
+    with device_context(x.device):
+        _gated_rms_norm_sigmoid_fwd_kernel[(cdiv(M, _FAST_GATE_ROWS),)](
+            x,
+            out,
+            weight,
+            z,
+            x.stride(0),
+            out.stride(0),
+            0 if z_is_3d else z.stride(0),
+            z.stride(0) if z_is_3d else 0,
+            z.stride(1) if z_is_3d else 0,
+            M,
+            eps,
+            N=N,
+            ROWS=_FAST_GATE_ROWS,
+            Z_IS_3D=z_is_3d,
+            Z_HEADS=z.shape[1] if z_is_3d else 1,
+            num_warps=1,
+        )
+    return out
+
+
 def rms_norm_gated(
     *,
     x,
@@ -359,6 +514,10 @@ def rms_norm_gated(
     weight = weight.contiguous()
     if bias is not None:
         bias = bias.contiguous()
+    if not _is_npu and _use_fast_sigmoid_gate(
+        x, weight, bias, z, group_size, norm_before_gate, is_rms_norm, activation
+    ):
+        return _gated_rms_norm_sigmoid_fwd(x, weight, eps, z).reshape(x_shape_og)
     if _is_npu:
         assert activation == "swish", "NPU only supports swish activation"
     y, mean, rstd = _layer_norm_fwd(
