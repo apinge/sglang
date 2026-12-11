@@ -104,11 +104,26 @@ CASES = [
 # Off the daily schedule, CI runs these only when selected explicitly: they take
 # four GPUs and check startup paths rather than serving accuracy or speed.
 DAILY_ONLY_CASES = {"Qwen3.8-Flash-TP2-RFork"}
+# Optional 8-GPU Qwen3.5-397B cases: excluded from the default run-qwen4-ci
+# test set; enabled via the `run-qwen3.5-397b-ci` label (or daily schedule /
+# explicit `case` / `include_qwen35_397b`).
+QWEN35_397B_LABEL = "run-qwen3.5-397b-ci"
+QWEN35_397B_CASES = {
+    "Qwen3.5-397B-TP8-Base",
+    "Qwen3.5-397B-TP8-DFlash",
+}
 # R-Fork validates startup and transferred weights; serving cases also test images.
 MULTIMODAL_CASES = {case[0] for case in CASES if case[3] != "rfork"}
 
 
-def matrix_cases(selected, event_name):
+def matrix_cases(
+    selected,
+    event_name,
+    labels=(),
+    *,
+    include_qwen35_397b=False,
+    same_repo_pr=True,
+):
     """Case IDs for the Actions matrix, in CASES order."""
     ids = [case[0] for case in CASES]
     unknown = selected - set(ids)
@@ -116,9 +131,25 @@ def matrix_cases(selected, event_name):
         raise ValueError(f"Unknown cases: {', '.join(sorted(unknown))}")
     if selected:
         return [name for name in ids if name in selected]
-    return [
-        name for name in ids if event_name == "schedule" or name not in DAILY_ONLY_CASES
-    ]
+    if event_name == "schedule":
+        return list(ids)
+
+    label_set = set(labels)
+    run_397b = include_qwen35_397b or (QWEN35_397B_LABEL in label_set)
+    # A fork PR carrying only `run-qwen3.5-397b-ci` (without `run-qwen4-ci`)
+    # runs just the optional 397B cases rather than pulling in the whole suite.
+    if (
+        event_name == "pull_request"
+        and not same_repo_pr
+        and run_397b
+        and "run-qwen4-ci" not in label_set
+    ):
+        return [name for name in ids if name in QWEN35_397B_CASES]
+
+    excluded = set(DAILY_ONLY_CASES)
+    if not run_397b:
+        excluded |= QWEN35_397B_CASES
+    return [name for name in ids if name not in excluded]
 
 
 def write_json(path, value):
@@ -1035,7 +1066,8 @@ def summarize_ci():
     ]
     if os.environ["CASES_RESULT"] == "skipped":
         errors.append(
-            "Qwen4 GPU cases did not run. Fork PRs require the run-qwen4-ci label."
+            "Qwen4 GPU cases did not run. Fork PRs require the run-qwen4-ci "
+            "(or run-qwen3.5-397b-ci) label."
         )
     output = root.parent / "qwen4-summary"
     output.mkdir(exist_ok=True)

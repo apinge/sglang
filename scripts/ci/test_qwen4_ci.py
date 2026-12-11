@@ -631,10 +631,52 @@ def test_rfork_case_needs_a_seed_and_a_fork_worth_of_gpus(tmp_path):
 def test_daily_only_cases_run_on_schedule_or_when_selected():
     ids = [case[0] for case in ci.CASES]
     daily = ci.DAILY_ONLY_CASES
+    optional_397b = ci.QWEN35_397B_CASES
     assert daily <= set(ids)
-    assert ci.matrix_cases(set(), "pull_request") == [i for i in ids if i not in daily]
+    assert optional_397b <= set(ids)
+    default_pr = [i for i in ids if i not in (daily | optional_397b)]
+    with_397b = [i for i in ids if i not in daily]
+    only_397b = [i for i in ids if i in optional_397b]
+
+    # Default PR / run-qwen4-ci excludes both daily-only and optional 397B cases.
+    assert ci.matrix_cases(set(), "pull_request") == default_pr
+    assert (
+        ci.matrix_cases(set(), "pull_request", ["run-qwen4-ci"], same_repo_pr=False)
+        == default_pr
+    )
+    # Adding run-qwen3.5-397b-ci opts into the two 397B cases.
+    assert (
+        ci.matrix_cases(
+            set(),
+            "pull_request",
+            ["run-qwen4-ci", ci.QWEN35_397B_LABEL],
+            same_repo_pr=False,
+        )
+        == with_397b
+    )
+    assert (
+        ci.matrix_cases(
+            set(), "pull_request", [ci.QWEN35_397B_LABEL], same_repo_pr=True
+        )
+        == with_397b
+    )
+    # Fork PR with only run-qwen3.5-397b-ci runs just the 397B cases.
+    assert (
+        ci.matrix_cases(
+            set(), "pull_request", [ci.QWEN35_397B_LABEL], same_repo_pr=False
+        )
+        == only_397b
+    )
+    # workflow_dispatch / workflow_call respect include_qwen35_397b.
+    assert ci.matrix_cases(set(), "workflow_dispatch") == default_pr
+    assert (
+        ci.matrix_cases(set(), "workflow_dispatch", include_qwen35_397b=True)
+        == with_397b
+    )
+    # Daily schedule and explicit selection still work as expected.
     assert ci.matrix_cases(set(), "schedule") == ids
     assert ci.matrix_cases(set(daily), "pull_request") == [i for i in ids if i in daily]
+    assert ci.matrix_cases(set(optional_397b), "pull_request") == only_397b
     with pytest.raises(ValueError, match="Unknown cases"):
         ci.matrix_cases({"bogus"}, "schedule")
 
