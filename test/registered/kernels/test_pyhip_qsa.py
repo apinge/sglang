@@ -338,9 +338,11 @@ class TestPyHIPQSA(CustomTestCase):
     def _check_attention_cache_and_padding(self, *, is_draft_worker):
         from pyhip.testing.qsa_reference import reference
 
-        for heads in (12, 6, 3):
+        for heads, kv_heads in ((16, 2), (8, 1), (4, 1), (12, 1), (6, 1), (3, 1)):
             for queries, prefixes in (((33,), (0,)), ((7, 0, 9), (2048, 0, 12))):
-                with self.subTest(heads=heads, queries=queries, prefixes=prefixes):
+                with self.subTest(
+                    heads=heads, kv_heads=kv_heads, queries=queries, prefixes=prefixes
+                ):
                     rows = sum(queries)
                     lengths = tuple(
                         count + prefix for count, prefix in zip(queries, prefixes)
@@ -352,7 +354,7 @@ class TestPyHIPQSA(CustomTestCase):
                         .reshape(len(queries), width)
                     )
                     table = table.roll(64, dims=1)
-                    shape = (len(queries) * width + 2, 1, 256)
+                    shape = (len(queries) * width + 2, kv_heads, 256)
                     pool = _AttentionPool(
                         torch.randn(shape, dtype=torch.bfloat16, device=self.device),
                         torch.randn(shape, dtype=torch.bfloat16, device=self.device),
@@ -400,7 +402,9 @@ class TestPyHIPQSA(CustomTestCase):
                         (rows + 2, heads, 256), dtype=torch.bfloat16, device=self.device
                     )
                     keys = torch.randn(
-                        (rows + 2, 1, 256), dtype=torch.bfloat16, device=self.device
+                        (rows + 2, kv_heads, 256),
+                        dtype=torch.bfloat16,
+                        device=self.device,
                     )
                     values = torch.randn_like(keys)
                     indices = torch.full(
@@ -430,8 +434,8 @@ class TestPyHIPQSA(CustomTestCase):
                     )
                     layer = SimpleNamespace(
                         tp_q_head_num=heads,
-                        tp_k_head_num=1,
-                        tp_v_head_num=1,
+                        tp_k_head_num=kv_heads,
+                        tp_v_head_num=kv_heads,
                         head_dim=256,
                         v_head_dim=256,
                         scaling=1 / 16,

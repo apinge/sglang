@@ -1,4 +1,4 @@
-# Qwen3.5 & Qwen3.8 PTPC Model Evaluation Guide
+# Qwen3.5, Qwen3.8 & Qwen4 Model Evaluation Guide
 
 ## Target Model
 
@@ -17,7 +17,9 @@ Qwen3.8 + MTP
 
 - [sammysun0711/Qwen3.8-Flash-Next-PTPC-FP8-PLE-BF16](https://huggingface.co/sammysun0711/Qwen3.8-Flash-Next-PTPC-FP8-PLE-BF16)
 
+Qwen4 35B + MTP
 
+- TP1/TP2/TP4: [yinfeliu/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16](https://huggingface.co/yinfeliu/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16)
 
 ## Set Environment
 
@@ -147,6 +149,8 @@ than `source` so their settings stay within their own processes.
 - Qwen3.8 base, MTP, and R-Fork CI cases share the TP2/TP4/TP8 launcher.
   The TP1 and long-context launchers also select Fastokens; R-Fork wrappers
   inherit it from the shared launcher.
+- Qwen4 uses the checkpoint's native Hugging Face tokenizer and processor.
+  Keep the model root as the tokenizer path for multimodal requests.
 
 
 
@@ -333,6 +337,68 @@ python3 -m sglang.benchmark.serving \
   --cache-report
 ```
 
+
+## Qwen4 35B Evaluation
+
+Target model: [yinfeliu/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16](https://huggingface.co/yinfeliu/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16).
+
+Run from `evaluation/`. TP1/TP2/TP4 use the same launcher, model path
+`/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16`, port `7080` and served model name `Qwen4-35B-A3B`.
+The defaults are TP2, EAGLE MTP 3/1/4 and 256K context, with SDMA and KV FP4 round-trip disabled.
+Weights remain PTPC FP8 and the KV cache uses BF16.
+Run one configuration at a time; override `MODEL_PATH` or `PORT` as needed.
+Console output is also saved under `evaluation/logs/`, with TP, MTP and a UTC timestamp in the filename.
+Set `LOG_FILE=/path/to/server.log` to choose another log file.
+
+### Launch server
+
+```bash
+# TP1 + MTP
+TP_SIZE=1 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
+
+# TP2 + MTP (default)
+TP_SIZE=2 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
+
+# TP2 target-only
+TP_SIZE=2 MTP=0 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
+
+# TP4 + MTP
+TP_SIZE=4 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
+```
+
+To re-enable KV FP4 round-trip for comparison, append the model-config override:
+
+```bash
+TP_SIZE=2 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh \
+  --json-model-override-args '{"text_config":{"kv_fp4_quant":true}}'
+```
+
+### Run benchmark
+
+Use the same workload for TP1/TP2/TP4: 8,000 input tokens, 500 output tokens,
+128 requests at concurrency 8, with 10 warmup requests.
+
+```bash
+BENCH_MODEL=/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16 \
+BENCH_SERVED_MODEL=Qwen4-35B-A3B BENCH_PORT=7080 \
+INPUT_TOKENS=8000 OUTPUT_TOKENS=500 MAX_CONCURRENCY=8 \
+NUM_PROMPTS=128 WARMUP_REQUESTS=10 DATASET_NAME=random \
+bash run_qwen35_pure_text_bench.sh
+```
+
+### Run GSM8K
+
+Use the shared evaluator for all TP sizes; defaults are 200 questions, 5-shot and temperature 0.
+Use a fresh result directory for each run. If the server's `PORT` is overridden,
+set `BENCH_PORT` to the same value for both benchmark and GSM8K.
+
+```bash
+PYTHONPATH=/opt/sglang/python:/opt/aiter \
+HIP_VISIBLE_DEVICES=4,5 CUDA_VISIBLE_DEVICES=4,5 \
+BENCH_PORT=7080 BENCH_SERVED_MODEL=Qwen4-35B-A3B \
+GSM8K_OUTPUT_DIR="gsm8k-qwen4-$(date -u +%Y%m%dT%H%M%SZ)" \
+bash run_gsm8k.sh
+```
 
 <details>
 <summary>Qwen 3.5 & Qwen 3.8 CI Overview</summary>

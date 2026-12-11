@@ -630,9 +630,108 @@ def test_rfork_case_needs_a_seed_and_a_fork_worth_of_gpus(tmp_path):
 def test_daily_only_cases_run_on_schedule_or_when_selected():
     ids = [case[0] for case in ci.CASES]
     daily = ci.DAILY_ONLY_CASES
+    optional_397b = ci.QWEN35_397B_CASES
     assert daily <= set(ids)
-    assert ci.matrix_cases(set(), "pull_request") == [i for i in ids if i not in daily]
+    assert optional_397b <= set(ids)
+    default_pr = [i for i in ids if i not in (daily | optional_397b)]
+    with_397b = [i for i in ids if i not in daily]
+    only_397b = [i for i in ids if i in optional_397b]
+
+    # Default PR / run-qwen4-ci excludes both daily-only and optional 397B cases.
+    assert ci.matrix_cases(set(), "pull_request") == default_pr
+    assert (
+        ci.matrix_cases(set(), "pull_request", ["run-qwen4-ci"], same_repo_pr=False)
+        == default_pr
+    )
+    # Adding run-qwen3.5-397b-ci opts into the two 397B cases.
+    assert (
+        ci.matrix_cases(
+            set(),
+            "pull_request",
+            ["run-qwen4-ci", ci.QWEN35_397B_LABEL],
+            same_repo_pr=False,
+        )
+        == with_397b
+    )
+    assert (
+        ci.matrix_cases(
+            set(), "pull_request", [ci.QWEN35_397B_LABEL], same_repo_pr=True
+        )
+        == with_397b
+    )
+    # Fork PR with only run-qwen3.5-397b-ci runs just the 397B cases.
+    assert (
+        ci.matrix_cases(
+            set(), "pull_request", [ci.QWEN35_397B_LABEL], same_repo_pr=False
+        )
+        == only_397b
+    )
+    # workflow_dispatch / workflow_call respect include_qwen35_397b.
+    assert ci.matrix_cases(set(), "workflow_dispatch") == default_pr
+    assert (
+        ci.matrix_cases(set(), "workflow_dispatch", include_qwen35_397b=True)
+        == with_397b
+    )
+    # Daily schedule and explicit selection still work as expected.
     assert ci.matrix_cases(set(), "schedule") == ids
     assert ci.matrix_cases(set(daily), "pull_request") == [i for i in ids if i in daily]
+    assert ci.matrix_cases(set(optional_397b), "pull_request") == only_397b
     with pytest.raises(ValueError, match="Unknown cases"):
         ci.matrix_cases({"bogus"}, "schedule")
+
+
+@pytest.mark.parametrize(
+    ("case_name", "disable_radix_cache", "expected_ok"),
+    [
+        ("Qwen3.8-Flash-TP2-Base", False, True),
+        ("Qwen3.8-Flash-TP2-Base", True, False),
+        ("Qwen3.8-Flash-TP2-MTP", False, True),
+        ("Qwen3.8-Flash-TP2-RFork", False, True),
+        ("Qwen3.5-35B-TP2-Base", True, True),
+        ("Qwen3.5-35B-TP2-Base", False, False),
+        ("Qwen3.5-35B-TP1-DFlash", False, True),
+    ],
+)
+def test_wait_ready_radix_cache_expectation(
+    monkeypatch, tmp_path, case_name, disable_radix_cache, expected_ok
+):
+    case = next(c for c in ci.CASES if c[0] == case_name)
+    model_path = tmp_path / case[1]
+    served_name = f"qwen4-{case_name}"
+    spec_algo = {"base": None, "dflash": "DFLASH", "mtp": "EAGLE", "rfork": None}[
+        case[3]
+    ]
+
+    class FakeServer:
+        returncode = None
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(ci, "urlopen", lambda *a, **kw: contextlib.nullcontext())
+
+    def fake_http_json(url):
+        if url.endswith("/v1/models"):
+            return {"data": [{"id": served_name}]}
+        return {
+            "server_args": {
+                "model_path": str(model_path),
+                "tp_size": case[2],
+                "speculative_algorithm": spec_algo,
+                "disable_radix_cache": disable_radix_cache,
+                "mm_feature_transport": "cuda_ipc",
+            }
+        }
+
+    monkeypatch.setattr(ci, "http_json", fake_http_json)
+    if expected_ok:
+        info = ci.wait_ready(
+            FakeServer(), "http://127.0.0.1:7080", case, model_path, served_name, 5
+        )
+        assert info["server_args"]["disable_radix_cache"] is disable_radix_cache
+    else:
+        with pytest.raises(ValueError, match="Endpoint does not match"):
+            ci.wait_ready(
+                FakeServer(), "http://127.0.0.1:7080", case, model_path, served_name, 5
+            )
+
