@@ -418,7 +418,7 @@ Use it without `--accuracy-only` or `--smoke` for the full workload.
 Performance uses 10 warmup requests. `Qwen3.5-35B-TP2-Base` runs
 `run_qwen35_pure_text_bench.sh` with 256 random requests at concurrency 8.
 Other serving cases, including `Qwen3.5-35B-TP2-C1` (the TP2 base server at concurrency 1), use 128 random requests at concurrency 1.
-Qwen3.5 uses 8,000 input / 500 output tokens, and Qwen3.8 uses 12,000 / 350.
+Qwen3.5 uses 8,000 input / 500 output tokens (`Qwen3.5-35B-TP2-C1` uses 5,000 / 500), and Qwen3.8 uses 12,000 / 350.
 Accuracy scores 200 examples and enforces the recorded gate.
 `Qwen3.5-35B-TP2-Base` also fails when its server log does not show the FlyDSL GDN decode or, after the full
 performance phase, the SDMA all-reduce overlap, so a missing mori cannot pass silently.

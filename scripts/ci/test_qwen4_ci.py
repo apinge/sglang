@@ -482,16 +482,16 @@ def test_case_runs_multimodal_after_text_phases_and_gates_failure(
 
 
 @pytest.mark.parametrize(
-    "case_id,smoke,prompts,concurrency",
+    "case_id,smoke,prompts,concurrency,input_tokens",
     [
-        ("Qwen3.5-35B-TP2-Base", False, 256, 8),
-        ("Qwen3.5-35B-TP2-Base", True, 2, 1),
-        ("Qwen3.5-35B-TP2-C1", False, 128, 1),
-        ("Qwen3.5-397B-TP8-Base", False, 128, 1),
+        ("Qwen3.5-35B-TP2-Base", False, 256, 8, 8000),
+        ("Qwen3.5-35B-TP2-Base", True, 2, 1, 8000),
+        ("Qwen3.5-35B-TP2-C1", False, 128, 1, 5000),
+        ("Qwen3.5-397B-TP8-Base", False, 128, 1, 8000),
     ],
 )
 def test_qwen35_pure_text_workload(
-    tmp_path, monkeypatch, case_id, smoke, prompts, concurrency
+    tmp_path, monkeypatch, case_id, smoke, prompts, concurrency, input_tokens
 ):
     case = next(case for case in ci.CASES if case[0] == case_id)
     model = tmp_path / case[1]
@@ -516,6 +516,7 @@ def test_qwen35_pure_text_workload(
         if script == "run_qwen35_pure_text_bench.sh":
             assert int(env.get("NUM_PROMPTS", 128)) == prompts
             assert int(env.get("MAX_CONCURRENCY", 1)) == concurrency
+            assert int(env.get("INPUT_TOKENS", 8000)) == input_tokens
             result = dict(
                 completed=prompts,
                 errors=[""] * prompts,

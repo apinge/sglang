@@ -837,6 +837,8 @@ def run_case(case, args, directory, row):
                 and not args.smoke
             ):
                 phase_env = dict(env, MAX_CONCURRENCY="8", NUM_PROMPTS="256")
+            elif phase == "performance" and name == "Qwen3.5-35B-TP2-C1":
+                phase_env = dict(env, INPUT_TOKENS="5000")
             try:
                 run_phase(script, directory, phase_env, server, timeout)
                 if phase == "accuracy":
