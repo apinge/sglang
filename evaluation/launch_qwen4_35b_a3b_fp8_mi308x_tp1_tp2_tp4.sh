@@ -59,9 +59,8 @@ command=(
   --linear-attn-backend triton
   --linear-attn-prefill-backend aiter
   --linear-attn-decode-backend aiter --linear-attn-verify-backend aiter
-  --disable-radix-cache
   --mamba-ssm-dtype float32 --kv-cache-dtype auto
-  --no-ple-offload-embedding --disable-radix-cache
+  --no-ple-offload-embedding
   --reasoning-parser qwen3 --tool-call-parser qwen3_coder
   --context-length "${CONTEXT_LENGTH:-262144}"
   --chunked-prefill-size "${CHUNKED_PREFILL_SIZE:-32768}"
