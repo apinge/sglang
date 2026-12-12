@@ -23,8 +23,10 @@ from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
-# Measured on MI308X TP2: chunking only pays from 8k tokens (2 chunks), 4 chunks from 16k.
+# Measured on MI308X TP2: chunking only pays from 8k tokens (2 chunks), 4 chunks from 16k;
+# inside a breakable prefill graph (no host-launched waits) it pays from 3k.
 _DEFAULT_MIN_TOKENS = 8192
+_GRAPH_MIN_TOKENS = 3072
 _FOUR_CHUNK_TOKENS = 16384
 _MOE_MODEL_TYPE = "qwen3_5_moe_text"
 
@@ -33,7 +35,7 @@ class _Plan:
     """Row chunks of one pipelined forward. `pending` hands the in-flight
     projection all-reduce from the patched out_proj / o_proj to the layer loop."""
 
-    __slots__ = ("num_tokens", "bounds", "pending")
+    __slots__ = ("num_tokens", "bounds", "pending", "start")
 
     def __init__(self, *, num_tokens: int, chunks: int):
         cuts = [num_tokens * i // chunks for i in range(chunks + 1)]
@@ -42,6 +44,8 @@ class _Plan:
             (a, b) for a, b in zip(cuts, cuts[1:]) if b > a
         ]
         self.pending: Optional[_PendingAllReduce] = None
+        # Hub put count when this forward began; waits are relative to it.
+        self.start = 0
 
 
 class _PendingAllReduce:
@@ -56,10 +60,10 @@ class _PendingAllReduce:
     def chunks(self) -> Iterator[Tuple[int, int, torch.Tensor]]:
         num_tokens = self._plan.num_tokens
         buf = self._ag._buf[self._writer._slot, : 2 * num_tokens]
-        first = self._writer._expected - len(self._plan.bounds)
+        first = self._writer._expected - len(self._plan.bounds) - self._plan.start
         peer = 1 - self._ag._rank
         for i, (r0, r1) in enumerate(self._plan.bounds):
-            self._ag._mori.wait(expected=first + i + 1, only=peer)
+            self._ag._mori.wait_relative(offset=first + i + 1, only=peer)
             # Rank 0 rows + rank 1 rows on both ranks keeps the replicas bit-identical.
             yield r0, r1, buf[r0:r1] + buf[num_tokens + r0 : num_tokens + r1]
 
@@ -131,13 +135,19 @@ class Qwen35SdmaAllReduce:
         from sglang.srt.layers.moe.utils import post_experts_output_is_complete
         from sglang.srt.model_executor.forward_batch_info import ForwardMode
         from sglang.srt.model_executor.runner import get_is_capture_mode
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+            is_in_breakable_cuda_graph,
+        )
         from sglang.srt.runtime_context import get_schedule
 
+        # Captured only by breakable prefill graphs: the waits are replayable.
+        capturing = get_is_capture_mode()
+        in_graph = capturing and is_in_breakable_cuda_graph()
         if (
             forward_batch.forward_mode != ForwardMode.EXTEND
-            or get_is_capture_mode()
+            or (capturing and not in_graph)
             or torch.compiler.is_compiling()
-            or num_tokens < self._min_tokens
+            or num_tokens < (_GRAPH_MIN_TOKENS if in_graph else self._min_tokens)
             or num_tokens > get_schedule().max_prefill_tokens
             or hidden_states_dtype != torch.bfloat16
             or not get_moe_a2a_backend().is_none()
@@ -235,6 +245,7 @@ class Qwen35SdmaAllReduce:
             num_tokens=hidden_states.shape[0],
             chunks=self._chunks_for(hidden_states.shape[0]),
         )
+        plan.start = self._ag._mori.received
         residual = hidden_states.clone()
         x = model.layers[model.start_layer].input_layernorm(hidden_states)
         self._active = plan
@@ -254,6 +265,11 @@ class Qwen35SdmaAllReduce:
                 x = torch.empty_like(residual)
                 for r0, r1, summed in mlp_ar.chunks():
                     _add_norm_rows(next_norm, summed, residual, x, rows=slice(r0, r1))
+            # Even per forward, so every forward (eager or replayed) starts on slot 0.
+            pushes = self._ag._mori.received - plan.start
+            if pushes // len(plan.bounds) % 2:
+                raise RuntimeError("Qwen3.5 SDMA all-reduce: odd all-reduce count")
+            self._ag._mori.base.add_(pushes)
         except BaseException:
             # Peer counters may be out of step now.
             self._usable = False

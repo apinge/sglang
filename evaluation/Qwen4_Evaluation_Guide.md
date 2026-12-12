@@ -175,6 +175,12 @@ Target model: [sammysun0711/Qwen3.5-35B-A3B-PTPC-FP8](https://huggingface.co/sam
 At TP2 the launcher overlaps the prefill all-reduces with compute over SDMA through mori (install it as for
 Qwen3.8 below; without mori the all-reduce runs, with a warning; `SGLANG_QWEN4_SP_SDMA_RS=0` turns it off)
 and selects the FlyDSL GDN decode (`--linear-attn-decode-backend aiter`).
+In decode it fuses each layer-boundary all-reduce with the residual add and RMSNorm into one aiter kernel
+(`--enable-aiter-allreduce-fusion --disable-aiter-allreduce-fusion-in-prefill`); prefill keeps the SDMA path.
+Prefills up to 10240 tokens replay a breakable prefill CUDA graph (`--cuda-graph-backend-prefill breakable
+--cuda-graph-max-bs-prefill 10240`). From 3072 tokens the graph runs the SDMA overlap in two row chunks; larger
+prefills run it eagerly (2 chunks, 4 from 16384 tokens). Inside the graph the GDN layers keep the FlyDSL prefill
+front end (conv + split + q/k L2 norm in one kernel) in their eager break.
 
 
 
