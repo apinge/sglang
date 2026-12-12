@@ -411,7 +411,7 @@ bash run_gsm8k.sh
 - Each new CI run resolves AITER `qwen38-flash-next-dev` and pyhip `dev` to their latest commits. Cases and GPU-only retries use the same resolved SHAs, recorded in `build.json`. Manual and reusable workflows accept `aiter_ref` and `pyhip_ref` overrides; companion-repository callers default to their PR or workflow commit.
 - Each GPU case job has a 60-minute timeout, including the image build. Cancellation stops its container, and the container also exits after 60 minutes from creation so its server workers cannot keep holding GPUs if the runner disconnects. Timed-out cases fail the final CI gate.
 - The final **Qwen4 CI** job calls `python3 scripts/ci/qwen4_ci.py summarize` to publish one combined table and the number of passing cases (for example, **7/7**).
-- The default case order is Qwen3.8 Flash TP2 base, Qwen3.8 Flash TP2 MTP, Qwen3.8 Flash TP2 R-Fork, Qwen3.5 35B TP2 base, Qwen3.5 35B TP1 DFlash, Qwen3.5 397B TP8 base, then Qwen3.5 397B TP8 DFlash. Local runs and the Actions matrix use this order. PR runs skip `Qwen3.8-Flash-TP2-RFork`; it runs in the daily schedule, or when selected with the `case` input. Direct local runs can evaluate multiple cases in one container and share its normal kernel cache:
+- The default case order is Qwen3.8 Flash TP2 base, Qwen3.8 Flash TP2 MTP, Qwen3.8 Flash TP2 R-Fork, Qwen3.5 35B TP2 base, Qwen3.5 35B TP2 C1, Qwen3.5 35B TP1 DFlash, Qwen3.5 397B TP8 base, then Qwen3.5 397B TP8 DFlash. Local runs and the Actions matrix use this order. PR runs skip `Qwen3.8-Flash-TP2-RFork`; it runs in the daily schedule, or when selected with the `case` input. Direct local runs can evaluate multiple cases in one container and share its normal kernel cache:
 
 ```bash
 python3 scripts/ci/qwen4_ci.py --models-root /raid/models \
@@ -423,7 +423,7 @@ same server. The R-Fork case checks startup, transferred weights, and GSM8K inst
 Use it without `--accuracy-only` or `--smoke` for the full workload.
 Performance uses 10 warmup requests. `Qwen3.5-35B-TP2-Base` runs
 `run_qwen35_pure_text_bench.sh` with 256 random requests at concurrency 8.
-Other serving cases use 128 random requests at concurrency 1.
+Other serving cases, including `Qwen3.5-35B-TP2-C1` (the TP2 base server at concurrency 1), use 128 random requests at concurrency 1.
 Qwen3.5 uses 8,000 input / 500 output tokens, and Qwen3.8 uses 12,000 / 350.
 Accuracy scores 200 examples and enforces the recorded gate.
 `Qwen3.5-35B-TP2-Base` also fails when its server log does not show the FlyDSL GDN decode or, after the full
@@ -485,6 +485,7 @@ Default runs evaluate all cases with 128 fixed-length performance requests and 2
 | Qwen3.8-Flash-TP2-MTP   | 98.5%     | 192                   |
 | Qwen3.8-Flash-TP2-RFork | 98.0%     | 191                   |
 | Qwen3.5-35B-TP2-Base    | 97.0%     | 189                   |
+| Qwen3.5-35B-TP2-C1      | 97.0%     | 189                   |
 | Qwen3.5-35B-TP1-DFlash  | 97.0%     | 189                   |
 | Qwen3.5-397B-TP8-Base   | 99.0%     | 193                   |
 | Qwen3.5-397B-TP8-DFlash | 98.5%     | 192                   |
