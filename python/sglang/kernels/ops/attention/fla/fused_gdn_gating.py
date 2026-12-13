@@ -15,18 +15,19 @@ def fused_gdn_gating_kernel(
     a,
     b,
     dt_bias,
-    seq_len,
+    n_elements,
     stride_a,
     stride_b,
     NUM_HEADS: tl.constexpr,
     beta: tl.constexpr,
     threshold: tl.constexpr,
-    BLK_HEADS: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
-    i_b, i_s, i_d = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    head_off = i_d * BLK_HEADS + tl.arange(0, BLK_HEADS)
-    off = i_b * seq_len * NUM_HEADS + i_s * NUM_HEADS + head_off
-    mask = head_off < NUM_HEADS
+    # BLOCK flattened (token, head) elements per program; same per-element math as before.
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = off < n_elements
+    i_b = off // NUM_HEADS
+    head_off = off % NUM_HEADS
     blk_A_log = tl.load(A_log + head_off, mask=mask)
     blk_a = tl.load(a + i_b * stride_a + head_off, mask=mask)
     blk_b = tl.load(b + i_b * stride_b + head_off, mask=mask)
@@ -50,12 +51,13 @@ def fused_gdn_gating(
     threshold: float = 20.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     batch, num_heads = a.shape
-    seq_len = 1
     stride_a = a.stride(0)
     stride_b = b.stride(0)
-    grid = (batch, seq_len, triton.cdiv(num_heads, 8))
     g = torch.empty(1, batch, num_heads, dtype=torch.float32, device=a.device)
     beta_output = torch.empty(1, batch, num_heads, dtype=torch.float32, device=b.device)
+    n_elements = batch * num_heads
+    BLOCK = 1024
+    grid = (triton.cdiv(n_elements, BLOCK),)
     fused_gdn_gating_kernel[grid](
         g,
         beta_output,
@@ -63,13 +65,13 @@ def fused_gdn_gating(
         a,
         b,
         dt_bias,
-        seq_len,
+        n_elements,
         stride_a,
         stride_b,
         num_heads,
         beta,
         threshold,
-        8,
-        num_warps=1,
+        BLOCK,
+        num_warps=4,
     )
     return g, beta_output
