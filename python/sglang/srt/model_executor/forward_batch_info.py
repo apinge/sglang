@@ -1368,9 +1368,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         seq_positions = seq_positions.view(batch_size, -1)
         # Split text-only and mixed batches here because SpecV2 text-only batches can avoid an extra D2H.
         if all(mm_input is None for mm_input in mm_inputs):
-            mrope_delta_tensor = torch.zeros(
-                (batch_size, 1), dtype=torch.int64, device=device
-            )
+            mrope_delta_tensor = None
         else:
             mrope_deltas = [
                 (
@@ -1380,10 +1378,18 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 )
                 for i in range(batch_size)
             ]
-            mrope_delta_tensor = torch.stack(mrope_deltas, dim=0).to(device=device)
-        next_input_positions = (
-            (seq_positions + mrope_delta_tensor).flatten().unsqueeze(0).repeat(3, 1)
-        )
+            mrope_delta_cpu = torch.stack(mrope_deltas, dim=0)
+            # Text requests of a multimodal model carry zero deltas. A pageable
+            # H2D copy would block the host on the stream (3x per spec step).
+            mrope_delta_tensor = (
+                mrope_delta_cpu.pin_memory().to(device=device, non_blocking=True)
+                if mrope_delta_cpu.any()
+                else None
+            )
+        positions = seq_positions.to(torch.int64)
+        if mrope_delta_tensor is not None:
+            positions = positions + mrope_delta_tensor
+        next_input_positions = positions.flatten().unsqueeze(0).repeat(3, 1)
 
         self.mrope_positions = next_input_positions
 
