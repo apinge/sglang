@@ -11,6 +11,7 @@ from sglang.srt.environ import envs
 
 _HC_MIX_DECODE = envs.SGLANG_HC_MIX_DECODE.get()
 _HC_MIX_DECODE_MAX_ROWS = envs.SGLANG_HC_MIX_DECODE_MAX_ROWS.get()
+_HC_COMBINE_NORM_MAX_ROWS = 128 if envs.SGLANG_QWEN4_FUSE_LAYER_HC_NORM.get() else 32
 
 
 class HyperConnectionConfig(msgspec.Struct, frozen=True):
@@ -432,7 +433,7 @@ class GatedResidual(HyperConnectionBase):
             and block_output.is_cuda
             and next_norm.group_size == self.hidden_size
             # MI308X, graph-timed: 4.4-11 us at 1-128 rows versus 9-15 us separately.
-            and 0 < hyper_input.shape[0] <= 128
+            and 0 < hyper_input.shape[0] <= _HC_COMBINE_NORM_MAX_ROWS
             and self.block_inject_weight.weight.dtype == block_output.dtype
             and next_norm.weight.dtype == block_output.dtype
             and hc_combine_norm_supported(
