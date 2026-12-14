@@ -127,6 +127,8 @@ class GatedResidual(HyperConnectionBase):
         self._gr_read_fn = None
         # Used only for logging and tracking the number of packaging runs in test statistics
         self._gr_read_pack_count = 0
+        # (folded merged weight, packed weights) for aiter's GR op; see gr_aiter.
+        self._aiter_gr = None
 
         norm_dim = (
             self.config.hidden_size * self.hc_count
@@ -204,6 +206,12 @@ class GatedResidual(HyperConnectionBase):
                 and (self.hidden_size // 8) % (vecs // 8) == 0
             )
 
+        if use_mix and not self._gr_read_enabled:
+            from sglang.srt.layers.gr_aiter import AiterGRMethod, supports_aiter_gr
+
+            if supports_aiter_gr(self):
+                self.quant_method = AiterGRMethod()
+
         def _mix_compute(
             hyper_input_normed: torch.Tensor,
             input_mix_weight_down: torch.Tensor,
@@ -247,6 +255,10 @@ class GatedResidual(HyperConnectionBase):
             raise RuntimeError(
                 "Moving packed PyHIP GR read weights requires a fresh model and graphs"
             )
+        if self._aiter_gr is not None:
+            raise RuntimeError(
+                "Moving packed aiter GR weights requires a fresh model and graphs"
+            )
         return super()._apply(fn, recurse=recurse)
 
     @torch.no_grad()
@@ -269,6 +281,14 @@ class GatedResidual(HyperConnectionBase):
             )
             return mixed_input, (hyper_input, hyper_input)
 
+        if normalized is None and self._aiter_ready(hyper_input):
+            # The residual pair carries this module's inject logits, not the
+            # normed input: the combine needs only those.
+            _, mixed_input, inj = self._aiter_op().flydsl_gr_two_stage_mix(
+                hyper_input, *self._aiter_args(), **self._aiter_kwargs()
+            )
+            return mixed_input, (hyper_input, inj)
+
         if normalized is not None:
             hyper_input_normed = normalized
         elif self.config.hc_per_branch_norm:
@@ -278,6 +298,72 @@ class GatedResidual(HyperConnectionBase):
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
         return self._mix_normed(hyper_input_normed), (hyper_input, hyper_input_normed)
+
+    # aiter's FlyDSL GR op (MI308X decode). Its mix also returns this module's
+    # inject logits, so the residual pair is (hyper_input, logits) instead of
+    # (hyper_input, normed); `_aiter_inj` tells the two apart.
+    def _aiter_ready(self, hyper_input: torch.Tensor) -> bool:
+        return (
+            self._aiter_gr is not None
+            and 0 < hyper_input.shape[0] <= self.quant_method.max_rows
+            and hyper_input.dtype == torch.bfloat16
+            and hyper_input.is_contiguous()
+        )
+
+    @staticmethod
+    def _aiter_op():
+        from sglang.srt.layers.gr_aiter import aiter_gr_ops
+
+        return aiter_gr_ops()
+
+    def _aiter_args(self):
+        w_inject = getattr(self, "block_inject_weight", None)
+        return (
+            self.hc_norm.weight,
+            self.input_mix_weight_down.weight,
+            self.input_mix_weight_up.weight,
+            None if w_inject is None else w_inject.weight,
+            self.hc_count,
+            self.config.rms_norm_eps,
+        )
+
+    def _aiter_kwargs(self):
+        folded, packed = self._aiter_gr
+        return {"w_down_merged": folded, "fold_w": True, "packed_weights": packed}
+
+    def _aiter_inj(self, residuals) -> Optional[torch.Tensor]:
+        logits = residuals[1]
+        if logits is None or logits.shape[-1] != self.hc_count:
+            return None
+        return logits
+
+    def combine_and_mix(
+        self, block_output: torch.Tensor, residuals, next_hc: "GatedResidual"
+    ):
+        """This combine fused with `next_hc.mix` in one aiter op, or None.
+
+        Returns `(mixed, residuals)` like `next_hc.mix(self.combine(...))`.
+        """
+        hyper_input = residuals[0]
+        inj = self._aiter_inj(residuals)
+        if (
+            inj is None
+            or not next_hc._aiter_ready(hyper_input)
+            or next_hc.hc_count != self.hc_count
+            or block_output.dtype != torch.bfloat16
+            or not block_output.is_contiguous()
+        ):
+            return None
+        r2, mixed_input, inj_next = (
+            self._aiter_op().flydsl_gr_two_stage_combine_and_mix(
+                hyper_input,
+                block_output,
+                inj,
+                *next_hc._aiter_args(),
+                **next_hc._aiter_kwargs(),
+            )
+        )
+        return mixed_input, (r2, inj_next)
 
     def can_mix_rows(self, hyper_input: torch.Tensor) -> bool:
         """Whether `mix_rows` (in-place norm on row slices) applies."""
@@ -361,6 +447,7 @@ class GatedResidual(HyperConnectionBase):
         hyper_input, hyper_input_normed = residuals
         return (
             self._jit_combine_ok
+            and self._aiter_inj(residuals) is None
             and hyper_input.is_cuda
             and dtype in (torch.bfloat16, torch.float16)
             and hyper_input.dtype == dtype
@@ -406,6 +493,7 @@ class GatedResidual(HyperConnectionBase):
         hyper_input, hyper_input_normed = residuals
         if (
             torch.version.hip is not None
+            and self._aiter_inj(residuals) is None
             and block_output.is_cuda
             and next_norm.group_size == self.hidden_size
             # MI308X: 3.5-4.5 us at 1-32 rows versus 7.5-8.5 us separately.
@@ -435,6 +523,17 @@ class GatedResidual(HyperConnectionBase):
         assert block_output.shape[-1] == self.hidden_size
         if block_output.shape[0] == 0:
             return hyper_input.to(self.params_dtype)
+
+        inj = self._aiter_inj(residuals)
+        if inj is not None:
+            return self._aiter_op().flydsl_gr_two_stage_combine(
+                hyper_input,
+                block_output.contiguous(),
+                inj,
+                self.hc_norm.weight,
+                self.hc_count,
+                self.config.rms_norm_eps,
+            )
 
         if (
             self._jit_combine_ok
