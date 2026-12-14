@@ -119,6 +119,141 @@ def fused_qwen4_short_conv_state(
 
 
 @triton.jit
+def _qwen4_verify_conv_window(
+    x_ptr,
+    state_ptr,
+    slot,
+    req,
+    channel,
+    channel_mask,
+    state_stride0,
+    state_stride1,
+    state_stride2,
+    p: tl.constexpr,
+    CHANNELS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    STATE_LEN: tl.constexpr,
+):
+    """Window column ``p`` (old state, then this request's rows) in x's dtype."""
+    if p < STATE_LEN:
+        value = tl.load(
+            state_ptr
+            + slot * state_stride0
+            + channel * state_stride1
+            + p * state_stride2,
+            mask=channel_mask,
+            other=0,
+        ).to(x_ptr.dtype.element_ty)
+    else:
+        value = tl.load(
+            x_ptr + (req * WIDTH + p - STATE_LEN) * CHANNELS + channel,
+            mask=channel_mask,
+            other=0,
+        )
+    return value
+
+
+@triton.jit
+def _qwen4_verify_conv_fused_kernel(
+    x_ptr,
+    residual_ptr,
+    weight_ptr,
+    state_ptr,
+    indices_ptr,
+    valid_ptr,
+    intermediate_ptr,
+    output_ptr,
+    weight_stride0,
+    weight_stride2,
+    state_stride0,
+    state_stride1,
+    state_stride2,
+    index_stride,
+    cache_stride0,
+    cache_stride1,
+    cache_stride2,
+    cache_stride3,
+    CHANNELS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    STATE_LEN: tl.constexpr,
+    KSIZE: tl.constexpr,
+    DILATION: tl.constexpr,
+    HAS_INTERMEDIATE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Prepare + depthwise conv1d + SiLU/residual finish for one request's rows."""
+    req = tl.program_id(0)
+    channel = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    channel_mask = channel < CHANNELS
+    slot = tl.load(indices_ptr + req * index_stride)
+
+    for t in tl.static_range(WIDTH):
+        # conv1d: fp32 accumulation over taps, BF16 output.
+        acc = tl.zeros((BLOCK,), dtype=tl.float32)
+        for k in tl.static_range(KSIZE):
+            w = tl.load(
+                weight_ptr + channel * weight_stride0 + k * weight_stride2,
+                mask=channel_mask,
+                other=0,
+            )
+            v = _qwen4_verify_conv_window(
+                x_ptr,
+                state_ptr,
+                slot,
+                req,
+                channel,
+                channel_mask,
+                state_stride0,
+                state_stride1,
+                state_stride2,
+                t + k * DILATION,
+                CHANNELS,
+                WIDTH,
+                STATE_LEN,
+            )
+            acc = tl.fma(w.to(tl.float32), v.to(tl.float32), acc)
+        conv = acc.to(x_ptr.dtype.element_ty).to(tl.float32)
+        activated = _round_bf16_to_fp32(conv * tl.sigmoid(conv))
+        row = req * WIDTH + t
+        residual = tl.load(
+            residual_ptr + row * CHANNELS + channel, mask=channel_mask, other=0
+        ).to(tl.float32)
+        valid = tl.load(valid_ptr + row)
+        tl.store(
+            output_ptr + row * CHANNELS + channel,
+            tl.where(valid, activated + residual, 0),
+            mask=channel_mask,
+        )
+        if HAS_INTERMEDIATE and STATE_LEN > 0:
+            # State after row t: the STATE_LEN window columns ending at t.
+            for j in tl.static_range(STATE_LEN):
+                v = _qwen4_verify_conv_window(
+                    x_ptr,
+                    state_ptr,
+                    slot,
+                    req,
+                    channel,
+                    channel_mask,
+                    state_stride0,
+                    state_stride1,
+                    state_stride2,
+                    t + 1 + j,
+                    CHANNELS,
+                    WIDTH,
+                    STATE_LEN,
+                )
+                tl.store(
+                    intermediate_ptr
+                    + req * cache_stride0
+                    + t * cache_stride1
+                    + channel * cache_stride2
+                    + j * cache_stride3,
+                    tl.where(valid, v, 0),
+                    mask=channel_mask,
+                )
+
+
+@triton.jit
 def _qwen4_verify_conv_prepare_kernel(
     x_ptr,
     state_ptr,
@@ -275,6 +410,42 @@ def fused_qwen4_verify_conv(
         x, residual, weight, state, state_indices, valid, width, dilation, intermediate
     ):
         raise ValueError("unsupported input for Qwen4 PLE verify convolution")
+    output = torch.empty_like(x)
+    if x.shape[0] == 0:
+        return output
+    requests = state_indices.numel()
+    channels, state_len = state.shape[1:]
+    block = 256
+    _qwen4_verify_conv_fused_kernel[(requests, triton.cdiv(channels, block))](
+        x,
+        residual,
+        weight,
+        state,
+        state_indices,
+        valid,
+        intermediate if intermediate is not None else x,
+        output,
+        weight.stride(0),
+        weight.stride(2),
+        *state.stride(),
+        state_indices.stride(0),
+        *(intermediate.stride() if intermediate is not None else (0, 0, 0, 0)),
+        CHANNELS=channels,
+        WIDTH=width,
+        STATE_LEN=state_len,
+        KSIZE=weight.shape[2],
+        DILATION=dilation,
+        HAS_INTERMEDIATE=intermediate is not None,
+        BLOCK=block,
+        enable_fp_fusion=False,
+    )
+    return output
+
+
+def _qwen4_verify_conv_reference(
+    x, residual, weight, state, state_indices, valid, width, dilation, intermediate
+):
+    """Three-launch form (prepare, torch conv1d, finish) the fused kernel matches."""
     output = torch.empty_like(x)
     if x.shape[0] == 0:
         return output
