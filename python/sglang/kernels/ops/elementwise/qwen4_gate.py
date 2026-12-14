@@ -5,7 +5,11 @@ import triton
 import triton.language as tl
 
 _QWEN4_HC_COUNT = 4
-_QWEN4_HIDDEN_SIZE = 2560
+_MAX_HIDDEN_SIZE = 4096
+
+
+def _supported_hidden(hidden: int) -> bool:
+    return 0 < hidden <= _MAX_HIDDEN_SIZE and hidden % 16 == 0
 
 
 @triton.jit
@@ -60,7 +64,9 @@ def can_fuse_qwen4_gate_value(gate: torch.Tensor, value: torch.Tensor) -> bool:
         and gate.is_contiguous()
         and value.is_cuda
         and value.dtype == gate.dtype
-        and value.shape == (gate.shape[0], _QWEN4_HIDDEN_SIZE)
+        and value.dim() == 2
+        and value.shape[0] == gate.shape[0]
+        and _supported_hidden(value.shape[1])
         and value.is_contiguous()
     )
 
@@ -70,8 +76,9 @@ def fused_qwen4_gate_value(gate: torch.Tensor, value: torch.Tensor) -> torch.Ten
 
     if not can_fuse_qwen4_gate_value(gate, value):
         raise ValueError("unsupported input for fused Qwen4 PLE gate/value")
+    hidden = value.shape[1]
     output = torch.empty(
-        (gate.shape[0], _QWEN4_HC_COUNT, _QWEN4_HIDDEN_SIZE),
+        (gate.shape[0], _QWEN4_HC_COUNT, hidden),
         dtype=value.dtype,
         device=value.device,
     )
@@ -82,8 +89,8 @@ def fused_qwen4_gate_value(gate: torch.Tensor, value: torch.Tensor) -> torch.Ten
             output,
             gate.shape[0],
             HC_COUNT=_QWEN4_HC_COUNT,
-            HIDDEN_SIZE=_QWEN4_HIDDEN_SIZE,
-            BLOCK_SIZE=4096,
+            HIDDEN_SIZE=hidden,
+            BLOCK_SIZE=triton.next_power_of_2(hidden),
             num_warps=8,
         )
     return output
@@ -124,13 +131,15 @@ def can_fuse_qwen4_gate_reduce(key, query, value):
         key.is_cuda
         and key.dtype == torch.bfloat16
         and key.ndim == 3
-        and key.shape[1:] == (_QWEN4_HC_COUNT, _QWEN4_HIDDEN_SIZE)
+        and value.ndim == 2
+        and _supported_hidden(value.shape[1])
+        and key.shape[1:] == (_QWEN4_HC_COUNT, value.shape[1])
         and key.is_contiguous()
         and query.shape == key.shape
         and query.dtype == key.dtype
         and query.device == key.device
         and query.is_contiguous()
-        and value.shape == (key.shape[0], _QWEN4_HIDDEN_SIZE)
+        and value.shape[0] == key.shape[0]
         and value.dtype == key.dtype
         and value.device == key.device
         and value.is_contiguous()
@@ -140,6 +149,7 @@ def can_fuse_qwen4_gate_reduce(key, query, value):
 def fused_qwen4_gate_reduce(key, query, value):
     if not can_fuse_qwen4_gate_reduce(key, query, value):
         raise ValueError("unsupported input for Qwen4 PLE gate reduction")
+    hidden = value.shape[1]
     output = torch.empty_like(key)
     if key.shape[0]:
         _qwen4_gate_reduce_kernel[(key.shape[0] * _QWEN4_HC_COUNT,)](
@@ -147,9 +157,9 @@ def fused_qwen4_gate_reduce(key, query, value):
             query,
             value,
             output,
-            HIDDEN_SIZE=_QWEN4_HIDDEN_SIZE,
+            HIDDEN_SIZE=hidden,
             HC_COUNT=_QWEN4_HC_COUNT,
-            BLOCK_SIZE=triton.next_power_of_2(_QWEN4_HIDDEN_SIZE),
+            BLOCK_SIZE=triton.next_power_of_2(hidden),
             enable_fp_fusion=False,
         )
     return output
