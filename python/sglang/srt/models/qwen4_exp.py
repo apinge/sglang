@@ -1732,6 +1732,13 @@ class Qwen4ExpLayerExtensionMixin:
         else:
             if not forward_batch.forward_mode.is_idle():
                 hidden_states = attn_tp_all_reduce(hidden_states)
+            # One aiter op for combine + norm + mix when the attention mix ran
+            # through aiter (MI308X decode rows).
+            fused = self.attn_hyper_connection.combine_and_mix(
+                hidden_states, residual, self.mlp_hyper_connection
+            )
+            if fused is not None:
+                return fused
             hidden_states, normalized = (
                 self.attn_hyper_connection.combine_and_normalize(
                     hidden_states, residual, self.mlp_hyper_connection.hc_norm
