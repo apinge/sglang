@@ -1218,6 +1218,9 @@ class Envs:
     # Route M<=32 bf16 lm_head GEMMs on gfx942 to the Triton skinny GEMV
     # instead of hipBLASLt.
     SGLANG_ENABLE_ROCM_LM_HEAD_GEMV = EnvBool(True)
+    # ROCm EAGLE topk=1: draft and greedy verify reduce the TP-sharded logits
+    # to argmax ids per rank instead of all-gathering the full vocab.
+    SGLANG_TP_SHARDED_GREEDY_LOGITS = EnvBool(True)
     SGLANG_DEEPGEMM_STANDARD_LAYOUT = EnvStr("auto")
     SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION = EnvFloat(0.25)
     # Cap the DeepGEMM masked grouped-GEMM per-expert padded capacity at

@@ -7,6 +7,7 @@ import torch
 
 from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
+    draft_topk1_from_ids,
     draft_topk1_postprocess,
 )
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
@@ -33,6 +34,7 @@ from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     TRTLLMMLABackend,
 )
+from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.utils import (
     draft_model_build_scope,
     speculative_moe_a2a_backend_context,
@@ -239,6 +241,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         self.init_token_map()
         self.init_lm_head()
+        self._maybe_enable_tp_sharded_greedy()
 
         if get_spec().speculative_use_rejection_sampling:
             target_vocab_size = self.target_worker.model_config.vocab_size
@@ -366,6 +369,36 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # Share the embedding and lm_head
             self.draft_runner.model.set_embed_and_head(embed, head)
             maybe_share_target_lm_head()
+
+    def _maybe_enable_tp_sharded_greedy(self):
+        """topk=1 drafting and the HIP verify only take the argmax of the
+        vocab-parallel logits: have both LM heads reduce them per TP rank
+        instead of all-gathering the full vocab (bit-identical ids). The verify
+        keeps its local shard for batches that still need full logits."""
+        if not (
+            _is_hip
+            and envs.SGLANG_TP_SHARDED_GREEDY_LOGITS.get()
+            # Subclasses drive their draft models differently.
+            and type(self) is EagleDraftWorker
+            and self.topk == 1
+            and not get_spec().speculative_use_rejection_sampling
+            and self.hot_token_id is None
+        ):
+            return
+        draft_lp = getattr(self.draft_runner.model, "logits_processor", None)
+        target_lp = getattr(
+            self.target_worker.model_runner.model, "logits_processor", None
+        )
+        if isinstance(draft_lp, LogitsProcessor) and draft_lp is not target_lp:
+            if draft_lp.enable_tp_sharded_greedy(
+                verify_only=False, keep_local_logits=False
+            ):
+                log_info_on_rank0(logger, "EAGLE draft: TP-sharded greedy logits")
+        if isinstance(target_lp, LogitsProcessor):
+            if target_lp.enable_tp_sharded_greedy(
+                verify_only=True, keep_local_logits=True
+            ):
+                log_info_on_rank0(logger, "EAGLE verify: TP-sharded greedy logits")
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner
@@ -727,13 +760,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.topk == 1
             and topk_index.shape[0] <= self._topk1_parents_prealloc.shape[0]
         )
-        # Materialize the chain directly only when the CUDA kernel can write
-        # every subsequent column. Other topk=1 paths retain the token list and
-        # assemble it with one final cat instead of launching a copy per step.
+        # Materialize the chain directly only when the Triton top-1 kernels can
+        # write every subsequent column. Other topk=1 paths retain the token
+        # list and assemble it with one final cat instead of launching a copy
+        # per step.
         draft_tokens_topk1 = None
         if (
             topk1_chain_fits
-            and _is_cuda
+            and (_is_cuda or _is_hip)
             and self.hot_token_id is None
             and not get_spec().speculative_use_rejection_sampling
         ):
@@ -807,7 +841,14 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     draft_probs_list.append(probs)
                     forward_batch.positions.add_(1)
                 elif self.topk == 1:
-                    if _is_cuda or _is_hip:
+                    if logits_output.next_token_greedy_ids is not None:
+                        topk_p, topk_index = draft_topk1_from_ids(
+                            logits_output.next_token_greedy_ids,
+                            forward_batch.positions,
+                            draft_tokens_topk1,
+                            i + 1,
+                        )
+                    elif _is_cuda or _is_hip:
                         topk_p, topk_index = draft_topk1_postprocess(
                             logits_output.next_token_logits,
                             forward_batch.positions,
@@ -830,11 +871,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.positions.add_(1)
                 if self.draft_runner.model_config.model_is_mrope:
                     forward_batch.mrope_positions.add_(1)
+                draft_vocab_size = (
+                    logits_output.next_token_logits.shape[-1]
+                    if logits_output.next_token_logits is not None
+                    else self.draft_runner.model_config.vocab_size
+                )
                 maybe_detect_oob(
                     topk_index,
                     0,
-                    logits_output.next_token_logits.shape[-1],
-                    f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
+                    draft_vocab_size,
+                    f"draft_forward step {i}: topk_index OOB vs vocab_size={draft_vocab_size}",
                 )
                 if self.hot_token_id is not None:
                     topk_index = self.hot_token_id[topk_index]
@@ -1011,7 +1057,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Assemble the next-iter draft spec_info from the extend output.
         use_rejection_sampling = get_spec().speculative_use_rejection_sampling
-        if (
+        if logits_output.next_token_greedy_ids is not None:
+            probs = None
+            topk_p, topk_index = draft_topk1_from_ids(
+                logits_output.next_token_greedy_ids[: forward_batch.batch_size]
+            )
+        elif (
             self.topk == 1
             and _is_hip
             and not use_rejection_sampling
@@ -1158,17 +1209,24 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             dsa_seed_topk_indices = dsa_extend_topk_capture[select_index]
 
         # Reorganize the spec info for the next batch
+        greedy_ids = draft_logits_output.next_token_greedy_ids
         if not can_run_decode_cuda_graph:
-            draft_logits_output.next_token_logits = (
-                draft_logits_output.next_token_logits[select_index]
-            )
+            if greedy_ids is not None:
+                greedy_ids = greedy_ids[select_index]
+            else:
+                draft_logits_output.next_token_logits = (
+                    draft_logits_output.next_token_logits[select_index]
+                )
             if draft_logits_output.hidden_states is not None:
                 draft_logits_output.hidden_states = draft_logits_output.hidden_states[
                     select_index
                 ]
         # Selected-row top-k remains worker-owned for both graph and eager
         # paths; the graph runner only moves the row selection before lm_head.
-        if get_spec().speculative_use_rejection_sampling:
+        if greedy_ids is not None:
+            ret_topk_p, ret_topk_index = draft_topk1_from_ids(greedy_ids)
+            ret_draft_probs = None
+        elif get_spec().speculative_use_rejection_sampling:
             ret_draft_probs, ret_topk_p, ret_topk_index = sample_draft_proposal(
                 draft_logits_output.next_token_logits,
                 batch.sampling_info.temperatures,
