@@ -1463,10 +1463,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 batch,
                 pp_proxy_tensors=pp_proxy_tensors,
                 grammar_barrier=grammar_barrier,
+                # Published inside verify, as soon as the lengths exist.
+                on_publish=on_publish,
             )
-            # Publish before draft_extend so the fence is at verify-end.
-            if on_publish is not None:
-                on_publish(batch_output.new_seq_lens)
             if (
                 self.speculative_num_steps == 0
                 and envs.SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND.get()
@@ -1959,7 +1958,13 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
             dw._rebuild_topk1_chain_buffers()
 
-    def verify(self, batch: ScheduleBatch, pp_proxy_tensors=None, grammar_barrier=None):
+    def verify(
+        self,
+        batch: ScheduleBatch,
+        pp_proxy_tensors=None,
+        grammar_barrier=None,
+        on_publish=None,
+    ):
         return run_eagle_verify(
             batch,
             pp_proxy_tensors=pp_proxy_tensors,
@@ -1974,4 +1979,5 @@ class EAGLEWorkerV2(BaseSpecWorker):
             metadata_ready_pre_pad=False,
             finalize_tree_path=True,
             grammar_barrier=grammar_barrier,
+            on_publish=on_publish,
         )

@@ -475,6 +475,7 @@ def run_eagle_verify(
     pp_proxy_tensors: Optional[PPProxyTensors] = None,
     grammar_barrier=None,
     uno_target_max_top_k: Optional[int] = None,
+    on_publish=None,
 ) -> GenerationBatchResult:
     """Shared verify step: target-verify forward, sampling, acceptance bookkeeping.
 
@@ -600,6 +601,10 @@ def run_eagle_verify(
         uno_target_max_top_k=uno_target_max_top_k,
     )
     new_seq_lens = batch.seq_lens + accept_lens
+    # Publish as soon as the committed lengths exist: the scheduler's prep of
+    # the next step then also overlaps the state commits below.
+    if on_publish is not None:
+        on_publish(new_seq_lens)
     clear_unaccepted_c128 = getattr(
         token_to_kv_pool_allocator.get_kvcache(),
         "clear_unaccepted_c128_draft_states",
