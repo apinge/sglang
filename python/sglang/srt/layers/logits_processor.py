@@ -26,6 +26,7 @@ from torch import nn
 from sglang.kernels.ops.activation.softcap import (
     softcap_inplace_logits as fused_softcap,
 )
+from sglang.kernels.ops.speculative.topk1 import tp_sharded_argmax
 from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
 from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
 from sglang.srt.environ import envs
@@ -227,6 +228,15 @@ class LogitsProcessorOutput:
 
     # Original flattened token indices when only a subset of hidden rows is captured.
     hidden_states_token_indices: Optional[torch.Tensor] = None
+
+    # Set instead of next_token_logits for forward modes enabled with
+    # LogitsProcessor.enable_tp_sharded_greedy(): the full-vocab argmax (first
+    # maximum) of every row, computed without gathering the TP-sharded logits.
+    # Not trimmed with the graph padding, so it may have extra trailing rows.
+    next_token_greedy_ids: Optional[torch.Tensor] = None
+    # This rank's vocab shard of those logits (same row padding), kept when the
+    # caller may still need them; see gather_tp_sharded_next_token_logits().
+    local_next_token_logits: Optional[torch.Tensor] = None
 
     ## Part 2: This part will be assigned in python/sglang/srt/layers/sampler.py::Sampler
     # he log probs of output tokens, if SGLANG_RETURN_ORIGINAL_LOGPROB = True, will get the log probs before applying temperature. If False, will get the log probs before applying temperature.
@@ -444,6 +454,18 @@ class LogitsMetadata:
         )
 
 
+def gather_tp_sharded_next_token_logits(
+    logits_output: LogitsProcessorOutput, num_rows: int, vocab_size: int
+) -> torch.Tensor:
+    """Materialize the float32 next_token_logits of a TP-sharded greedy output
+    (see LogitsProcessor.enable_tp_sharded_greedy) from its first num_rows rows.
+    """
+    local_logits = logits_output.local_next_token_logits[:num_rows]
+    logits = get_parallel().tp_group.all_gather(local_logits.contiguous(), dim=-1)
+    logits_output.next_token_logits = logits[:, :vocab_size].float()
+    return logits_output.next_token_logits
+
+
 class LogitsProcessor(nn.Module):
     def __init__(
         self,
@@ -490,6 +512,9 @@ class LogitsProcessor(nn.Module):
         self.return_full_logits = return_full_logits
         self.enable_mis = get_exec().features.enable_mis
         self.rl_on_policy_target = get_exec().deterministic.rl_on_policy_target
+        self.tp_sharded_greedy = False
+        self.tp_sharded_greedy_verify_only = False
+        self.tp_sharded_greedy_keep_local_logits = False
 
         self._logits_gatherer = triton_symm_mem_ag.MultimemAllGatherer(
             max_tokens=triton_symm_mem_ag.recommended_max_tokens(
@@ -511,6 +536,83 @@ class LogitsProcessor(nn.Module):
             chunking_group = group.cpu_group
         self.input_logprob_processor = InputLogprobProcessor(
             self.vocab_size, chunking_group=chunking_group
+        )
+
+    def enable_tp_sharded_greedy(
+        self, *, verify_only: bool, keep_local_logits: bool
+    ) -> bool:
+        """Return greedy ids instead of TP-gathered logits for callers that
+        only take the argmax (e.g. topk=1 drafting, greedy verify).
+
+        Affects forward passes without input logprobs (only TARGET_VERIFY ones
+        if ``verify_only``): their outputs carry ``next_token_greedy_ids`` and
+        no ``next_token_logits``; ``keep_local_logits`` also keeps the local
+        shard for gather_tp_sharded_next_token_logits(). Returns False (and
+        changes nothing) for layouts other than a plain TP vocab split or when
+        logits are rescaled after the LM head.
+        """
+        if (
+            not self.do_tensor_parallel_all_gather
+            or self.use_attn_tp_group
+            or self.do_tensor_parallel_all_gather_dp_attn
+            or self.use_tp_lm_head_all_to_all
+            or self.logit_scale is not None
+            or self.final_logit_softcapping is not None
+            or self.return_full_logits
+        ):
+            return False
+        self.tp_sharded_greedy = True
+        self.tp_sharded_greedy_verify_only = verify_only
+        self.tp_sharded_greedy_keep_local_logits = keep_local_logits
+        return True
+
+    def _use_tp_sharded_greedy(
+        self, lm_head: VocabParallelEmbedding, logits_metadata: LogitsMetadata
+    ) -> bool:
+        if not self.tp_sharded_greedy:
+            return False
+        if (
+            self.tp_sharded_greedy_verify_only
+            and not logits_metadata.forward_mode.is_target_verify()
+        ):
+            return False
+        # Plain vocab-parallel head: no LoRA wrapper and no added vocab.
+        return (
+            not hasattr(lm_head, "set_lora")
+            and getattr(lm_head, "tp_size", 1) == get_parallel().tp_size
+            and getattr(lm_head, "num_added_embeddings", 0) == 0
+        )
+
+    def _get_tp_sharded_greedy_output(
+        self,
+        pruned_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        sample_indices: Optional[torch.Tensor],
+        hidden_states_to_store: Optional[torch.Tensor],
+        logits_metadata: LogitsMetadata,
+    ) -> LogitsProcessorOutput:
+        logits = self._compute_lm_head(pruned_states, lm_head)
+        if sample_indices is not None:
+            logits = logits[sample_indices]
+        tp_group = get_parallel().tp_group
+        shard_width = logits.shape[-1]
+        # Same column layout as the gathered logits that _get_logits() trims
+        # to vocab_size.
+        vocab_start = tp_group.rank_in_group * shard_width
+        greedy_ids = tp_sharded_argmax(
+            logits,
+            vocab_start=vocab_start,
+            valid_cols=max(0, min(shard_width, self.vocab_size - vocab_start)),
+            group=tp_group,
+        )
+        return LogitsProcessorOutput(
+            next_token_logits=None,
+            hidden_states=hidden_states_to_store,
+            next_token_greedy_ids=greedy_ids,
+            local_next_token_logits=(
+                logits if self.tp_sharded_greedy_keep_local_logits else None
+            ),
+            mm_input_embeds=logits_metadata.mm_input_embeds,
         )
 
     def forward(
@@ -599,6 +701,14 @@ class LogitsProcessor(nn.Module):
         del hidden_states
 
         if not logits_metadata.extend_return_logprob:
+            if self._use_tp_sharded_greedy(lm_head, logits_metadata):
+                return self._get_tp_sharded_greedy_output(
+                    pruned_states,
+                    lm_head,
+                    sample_indices,
+                    hidden_states_to_store,
+                    logits_metadata,
+                )
             # Compute logits for both input and sampled tokens.
             logits = self._get_logits(pruned_states, lm_head, logits_metadata)
             sampled_logits = (
