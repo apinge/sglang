@@ -23,12 +23,14 @@ from sglang.srt.runtime_context import attention_backends
 from sglang.srt.utils import (
     cpu_has_amx_support,
     is_cuda,
+    is_hip,
     is_npu,
     is_xpu,
     support_triton,
 )
 
 _is_cuda = is_cuda()
+_is_hip = is_hip()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
 _is_cpu_amx_available = cpu_has_amx_support()
@@ -256,6 +258,14 @@ class MRotaryEmbedding(RotaryEmbedding):
         self._match_cos_sin_cache_dtype(query)
         if positions.ndim == 2 and self.mrope_section:
             return self.forward_triton(positions, query, key)
+        if (
+            _is_hip
+            and positions.ndim == 1
+            and self.mrope_section
+            and fused_set_kv_buffer_arg is None
+        ):
+            # Text-only positions (e.g. the MTP draft): every mrope axis is the position.
+            return self.forward_triton(positions.expand(3, -1).contiguous(), query, key)
         return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
 
     def forward_triton(
