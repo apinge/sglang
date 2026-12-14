@@ -226,6 +226,7 @@ def _qsa_sparse_paged_gqa_kernel(
     if part * partition_size >= TOPK:
         return
     if PREFETCH_INDICES:
+        tl.static_assert(PAGE_SIZE == 1)
         # Resolve the split's dependent index/table loads before the QK/PV loop.
         # Invalid entries stay -1 so every query retains its own visibility mask.
         preload_offsets = tl.arange(0, PRELOAD_WIDTH)
