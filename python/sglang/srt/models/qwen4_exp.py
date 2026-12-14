@@ -1689,7 +1689,9 @@ class Qwen4ExpLayerExtensionMixin:
                     ple_query, forward_batch, ple_batch
                 )
 
-        hidden_states, residual = self.attn_hyper_connection.mix(hidden_states)
+        hidden_states, residual = self.attn_hyper_connection.mix(
+            hidden_states, normalized=residual if self.ple is None else None
+        )
         if seq_parallel is not None:
             hidden_states = self._sp_all_gather_attn_input(hidden_states, seq_parallel)
         return hidden_states, residual
@@ -1874,6 +1876,12 @@ class Qwen4ExpLayerExtensionMixin:
                 self.mlp_hyper_connection, hidden_states, residual, seq_parallel
             )
         else:
+            next_norm = getattr(self, "_next_hc_norm", None)
+            if next_norm is not None:
+                # (combined, the next HC's normed input or None) in one kernel.
+                return self.mlp_hyper_connection.combine_and_normalize(
+                    hidden_states, residual, next_norm
+                )
             hidden_states = self.mlp_hyper_connection.combine(hidden_states, residual)
         return hidden_states, None
 
@@ -2141,6 +2149,23 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             if self.pp_group.is_last_rank
             else PPMissingLayer()
         )
+        if envs.SGLANG_QWEN4_FUSE_LAYER_HC_NORM.get():
+            # A layer's closing combine also normalizes the next HC input, except
+            # into a PLE layer, whose PLE adds to the stream before the norm.
+            for layer_id in range(self.start_layer, self.end_layer):
+                if layer_id + 1 < self.end_layer:
+                    nxt = self.layers[layer_id + 1]
+                    norm = (
+                        None
+                        if nxt.ple is not None
+                        else nxt.attn_hyper_connection.hc_norm
+                    )
+                elif self.pp_group.is_last_rank:
+                    norm = self.hyper_connection_mixer.hc_norm
+                else:
+                    norm = None
+                # Not a submodule: that would re-home the norm's weight name.
+                object.__setattr__(self.layers[layer_id], "_next_hc_norm", norm)
         # PLE's short conv mixes neighbouring tokens, so the residual stream is
         # sharded only after the last PLE layer.
         self._seq_parallel_first_layer = max(config.ple_layer_ids, default=0)
@@ -2225,6 +2250,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             layer = self.layers[i]
             if seq_parallel is not None and i == self._seq_parallel_first_layer:
                 hidden_states = seq_parallel.scatter(hidden_states)
+                residual = None
             if i + 1 < self.end_layer:
                 next_ple = self.layers[i + 1].ple
                 if next_ple is not None:
@@ -2262,7 +2288,9 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             return PPProxyTensors(proxy_tensors)
 
         hc_hidden_states = hidden_states
-        hidden_states, _ = self.hyper_connection_mixer.mix(hidden_states)
+        hidden_states, _ = self.hyper_connection_mixer.mix(
+            hidden_states, normalized=residual
+        )
         if not forward_batch.forward_mode.is_idle():
             return hidden_states, hc_hidden_states
 

@@ -322,6 +322,8 @@ class Envs:
     # Arbitrary; smaller batches (decode, short prefill) keep the all-reduce.
     # Qwen3.5 uses it only when set (own default 8192).
     SGLANG_QWEN4_SEQ_PARALLEL_MIN_TOKENS = EnvInt(2048)
+    # Fuse each layer's closing HC combine with the next HC norm (<= 128 rows, ROCm).
+    SGLANG_QWEN4_FUSE_LAYER_HC_NORM = EnvBool(True)
     # ROCm, sequence-parallel prefill: move each communication to SDMA, overlapped with compute.
     # Needs mori (layers/sdma_mori.py); without it the aiter collectives run, with a warning.
     # RS: the producing projection runs in row chunks, each pushed as it finishes.

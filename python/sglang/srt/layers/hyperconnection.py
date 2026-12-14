@@ -431,9 +431,8 @@ class GatedResidual(HyperConnectionBase):
             torch.version.hip is not None
             and block_output.is_cuda
             and next_norm.group_size == self.hidden_size
-            # MI308X: 3.5-4.5 us at 1-32 rows versus 7.5-8.5 us separately.
-            # At 128+ rows the existing combine and norm are faster.
-            and 0 < hyper_input.shape[0] <= 32
+            # MI308X, graph-timed: 4.4-11 us at 1-128 rows versus 9-15 us separately.
+            and 0 < hyper_input.shape[0] <= 128
             and self.block_inject_weight.weight.dtype == block_output.dtype
             and next_norm.weight.dtype == block_output.dtype
             and hc_combine_norm_supported(
