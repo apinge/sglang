@@ -296,8 +296,12 @@ def fused_mamba_state_scatter_with_mask(
     if not src.is_contiguous():
         raise ValueError("src tensor must be contiguous")
 
-    # Block size for copying elements
+    # Block size for copying elements. ROCm, MI308X: 8192-element blocks move the
+    # 1 MB-per-layer GDN SSM states ~20% faster than 1024 (bs 8-12, 30 layers).
     BLOCK_SIZE = 1024
+    num_warps = 4
+    if torch.version.hip is not None and elem_per_entry >= 8192:
+        BLOCK_SIZE, num_warps = 8192, 8
 
     # Grid over all requests - invalid ones will early-exit in the kernel
     grid = (total_requests, num_layers, triton.cdiv(elem_per_entry, BLOCK_SIZE))
@@ -317,6 +321,7 @@ def fused_mamba_state_scatter_with_mask(
         src_step_size,
         dst_req_size,
         BLOCK_SIZE=BLOCK_SIZE,
+        num_warps=num_warps,
     )
 
 
