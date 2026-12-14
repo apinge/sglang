@@ -285,7 +285,8 @@ class MoriSdmaHub:
         ) = _build_kernels(self.rank, self.world)
         self._compiled = {}
         self.received = 0
-        self._base: Optional[torch.Tensor] = None
+        # Allocated here, never inside a graph capture (that would record its memset).
+        self._base = torch.zeros(1, dtype=torch.int32, device=self.device)
 
     def _launch(self, name, jit_fn, *args) -> None:
         stream = self._fx.Stream(torch.cuda.current_stream())
@@ -333,8 +334,6 @@ class MoriSdmaHub:
     def base(self) -> torch.Tensor:
         """Puts landed before the current forward, for wait_relative; its owner
         advances it on the stream so graph replays keep counting."""
-        if self._base is None:
-            self._base = torch.zeros(1, dtype=torch.int32, device=self.device)
         return self._base
 
     def wait_relative(self, *, offset: int, only: int) -> None:
