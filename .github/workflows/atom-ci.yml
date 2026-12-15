@@ -1,0 +1,273 @@
+name: ATOM MI308X CI
+
+# SGLang scheduler + ATOM model backend (apinge/ATOM SGLang plugin) on the Qwen4 CI
+# harness: same models, evaluation scripts and GSM8K references as Qwen4 MI308X CI.
+on:
+  pull_request:
+    branches: [qwen4_v0.5.21]
+    types: [opened, reopened, synchronize, ready_for_review, labeled]
+  schedule:
+    - cron: '0 22 * * *' # 06:00 China time (UTC+8), after the Qwen4 daily run
+  workflow_dispatch:
+    inputs:
+      sglang_ref:
+        description: 'SGLang ref; empty uses this workflow ref'
+        type: string
+      atom_ref:
+        description: 'apinge/ATOM ref; empty uses compat/qwen38-sglang-production-aiter'
+        type: string
+      aiter_ref:
+        description: 'AITER ref; empty uses qwen38-flash-next-dev'
+        type: string
+      pyhip_ref:
+        description: 'pyhip ref; empty uses dev'
+        type: string
+      smoke:
+        description: 'Diagnostic two-request/two-example run; no accuracy gate'
+        type: boolean
+        default: false
+      case:
+        description: 'Comma-separated ATOM case IDs; empty runs all ATOM cases'
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: atom-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  validate:
+    name: ATOM CPU validation
+    # PRs run ATOM cases only with the run-atom-ci label; otherwise the workflow is skipped.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (!github.event.pull_request.draft &&
+       contains(github.event.pull_request.labels.*.name, 'run-atom-ci'))
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.sources.outputs.matrix }}
+      harness_sha: ${{ steps.sources.outputs.harness_sha }}
+      sglang_repository: ${{ steps.sources.outputs.sglang_repository }}
+      sglang_sha: ${{ steps.sources.outputs.sglang_sha }}
+      atom_sha: ${{ steps.sources.outputs.atom_sha }}
+      aiter_sha: ${{ steps.sources.outputs.aiter_sha }}
+      pyhip_sha: ${{ steps.sources.outputs.pyhip_sha }}
+    env:
+      SGLANG_REPOSITORY: ${{ !inputs.sglang_ref && github.event.pull_request.head.repo.full_name || github.repository }}
+      SGLANG_REF: ${{ inputs.sglang_ref || github.event.pull_request.head.sha || github.sha }}
+      ATOM_REF: ${{ inputs.atom_ref || 'compat/qwen38-sglang-production-aiter' }}
+      AITER_REF: ${{ inputs.aiter_ref || 'qwen38-flash-next-dev' }}
+      PYHIP_REF: ${{ inputs.pyhip_ref || 'dev' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate the CI driver and evaluation shell scripts
+        run: |
+          python3 -m venv "$RUNNER_TEMP/qwen4-tests"
+          "$RUNNER_TEMP/qwen4-tests/bin/pip" install pytest==8.3.5
+          "$RUNNER_TEMP/qwen4-tests/bin/python" -m pytest scripts/ci/test_qwen4_ci.py -q
+          for script in evaluation/*.sh; do bash -n "$script"; done
+          echo "Driver unit tests and evaluation shell syntax checks passed." >> "$GITHUB_STEP_SUMMARY"
+      - name: Checkout candidate to freeze its revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.SGLANG_REPOSITORY }}
+          ref: ${{ env.SGLANG_REF }}
+          path: candidate
+          persist-credentials: false
+      - name: Checkout ATOM to freeze its revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: apinge/ATOM
+          ref: ${{ env.ATOM_REF }}
+          path: atom-source
+          persist-credentials: false
+      - name: Checkout AITER to freeze its revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: apinge/aiter
+          ref: ${{ env.AITER_REF }}
+          path: aiter-source
+          persist-credentials: false
+      - name: Checkout pyhip to freeze its revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: tingqli/pyhip
+          ref: ${{ env.PYHIP_REF }}
+          path: pyhip-source
+          persist-credentials: false
+      - name: Select cases and preserve source revisions for retries
+        id: sources
+        env:
+          SELECTED_CASES: ${{ inputs.case }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts/ci")
+          from qwen4_ci import matrix_cases
+
+          selected = {name.strip() for name in os.environ.get("SELECTED_CASES", "").split(",") if name.strip()}
+          try:
+              cases = matrix_cases(selected, os.environ["GITHUB_EVENT_NAME"], suite="atom")
+          except ValueError as exc:
+              raise SystemExit(str(exc))
+          revisions = {
+              name: subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True).strip()
+              for name, path in (
+                  ("harness_sha", "."),
+                  ("sglang_sha", "candidate"),
+                  ("atom_sha", "atom-source"),
+                  ("aiter_sha", "aiter-source"),
+                  ("pyhip_sha", "pyhip-source"),
+              )
+          }
+          outputs = {
+              **revisions,
+              "sglang_repository": os.environ["SGLANG_REPOSITORY"],
+              "matrix": json.dumps({"case": cases}),
+          }
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
+              for name, value in outputs.items():
+                  stream.write(f"{name}={value}\n")
+          print(f"Selected cases: {outputs['matrix']}")
+          print(f"Source revisions: {revisions}")
+          PY
+
+  gpu:
+    name: ATOM (${{ matrix.case }})
+    needs: validate
+    runs-on: ${{ fromJSON(vars.QWEN4_RUNNER_LABELS || '["self-hosted"]') }}
+    # ATOM's Triton GDN kernels autotune during server warmup.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.validate.outputs.matrix) }}
+    env:
+      QWEN4_WORK_ROOT: ${{ vars.QWEN4_WORK_ROOT || '/tmp' }}
+      MODELS_ROOT: ${{ vars.QWEN4_MODELS_ROOT || '/raid/models' }}
+      BASE_IMAGE: ${{ vars.QWEN4_BASE_IMAGE || 'rocm/ali-private:ubuntu22.04_rocm7.14.0_cp310_torch2.12.0_sglang_4d63dea_aiter_514c166_20261105_v2' }}
+      IMAGE: atom-ci:${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.case }}
+      CONTAINER: atom-ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.case }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.harness_sha }}
+          persist-credentials: false
+      - name: Checkout candidate source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ needs.validate.outputs.sglang_repository }}
+          ref: ${{ needs.validate.outputs.sglang_sha }}
+          path: candidate
+          persist-credentials: false
+      - name: Set temporary paths
+        run: |
+          mkdir -p "$QWEN4_WORK_ROOT"
+          work_dir=$(mktemp -d "$QWEN4_WORK_ROOT/atom-ci.XXXXXX")
+          mkdir -p "$work_dir/results" "$work_dir/docker" "$work_dir/buildx"
+          echo "RESULTS=$work_dir/results" >> "$GITHUB_ENV"
+          echo "DOCKER_CONFIG=$work_dir/docker" >> "$GITHUB_ENV"
+          echo "BUILDX_CONFIG=$work_dir/buildx" >> "$GITHUB_ENV"
+      - name: Require cached base image
+        run: |
+          docker info >/dev/null
+          if ! docker image inspect "$BASE_IMAGE" >/dev/null 2>&1; then
+            echo "::error::Base image $BASE_IMAGE is not cached on this runner. Load it into the runner's Docker daemon before running ATOM CI; registry login and image pulls are disabled."
+            exit 1
+          fi
+      - name: Build case image with ATOM using the pinned sources and Docker cache
+        env:
+          ATOM_REF: ${{ needs.validate.outputs.atom_sha }}
+          AITER_REF: ${{ needs.validate.outputs.aiter_sha }}
+          PYHIP_REF: ${{ needs.validate.outputs.pyhip_sha }}
+        run: |
+          docker build --builder default --pull=false --network=host --progress=plain --build-arg "AITER_REF=$AITER_REF" \
+            --build-arg "PYHIP_REF=$PYHIP_REF" --build-arg "ATOM_REF=$ATOM_REF" \
+            --build-arg "BASE_IMAGE=$BASE_IMAGE" --build-arg SGLANG_SOURCE=candidate \
+            -f evaluation/Dockerfile.ci -t "$IMAGE" . \
+            2>&1 | tee "$RESULTS/build.log"
+      - name: Run evaluation scripts and accuracy gate
+        env:
+          CASE_ID: ${{ matrix.case }}
+          SMOKE: ${{ inputs.smoke }}
+        run: |
+          trap 'docker stop -t 5 "$CONTAINER" >/dev/null 2>&1 || true' INT TERM
+          touch /tmp/qwen4-mi308x.lock
+          args=(--suite atom --output /results/evaluation --case "$CASE_ID")
+          if [ "$SMOKE" = true ]; then args+=(--smoke); fi
+          docker run --pull=never -d --name "$CONTAINER" --device /dev/kfd --device /dev/dri \
+            --ipc=host --network=host --group-add video --ulimit nofile=65536:65536 --security-opt seccomp=unconfined \
+            -v "$MODELS_ROOT:/models:ro" -v "$RESULTS:/results" \
+            -v /tmp/qwen4-mi308x.lock:/tmp/qwen4-mi308x.lock \
+            "$IMAGE" sleep 5400
+          docker exec "$CONTAINER" python3 scripts/ci/qwen4_ci.py "${args[@]}" &
+          wait "$!"
+      - name: Preserve provenance and clean up
+        if: always()
+        run: |
+          if docker inspect "$CONTAINER" >/dev/null 2>&1; then
+            docker cp "$CONTAINER:/ci/build.json" "$RESULTS/build.json" || true
+            docker exec "$CONTAINER" chown -R "$(id -u):$(id -g)" /results || true
+            docker rm -f "$CONTAINER"
+          fi
+          docker image rm "$IMAGE" 2>/dev/null || true
+          if [ -n "${DOCKER_CONFIG:-}" ]; then rm -rf -- "$DOCKER_CONFIG"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: atom-results-${{ matrix.case }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.RESULTS }}/**
+            !${{ env.RESULTS }}/**/cache/**
+            !${{ env.RESULTS }}/**/core
+            !${{ env.RESULTS }}/**/core.*
+          if-no-files-found: warn
+          retention-days: 30
+
+  gate:
+    name: ATOM CI
+    needs: [validate, gpu]
+    if: always() && needs.validate.result != 'skipped'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    env:
+      VALIDATION_RESULT: ${{ needs.validate.result }}
+      CASES_RESULT: ${{ needs.gpu.result }}
+    steps:
+      - name: Checkout the summary formatter
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.harness_sha || github.sha }}
+          persist-credentials: false
+      - name: Collect case results from this run, including earlier retry attempts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          pattern: atom-results-*
+          path: ${{ runner.temp }}/qwen4-case-results
+      - name: Summarize results and require every selected case to pass
+        if: always()
+        env:
+          CI_SUITE: atom
+          CASE_MATRIX: ${{ needs.validate.outputs.matrix }}
+          CASE_FILTER: ${{ inputs.case }}
+          SMOKE: ${{ inputs.smoke }}
+          DAILY_PRESSURE: false
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/qwen4_ci.py summarize

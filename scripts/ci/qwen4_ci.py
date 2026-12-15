@@ -112,8 +112,48 @@ QWEN35_397B_CASES = {
     "Qwen3.5-397B-TP8-Base",
     "Qwen3.5-397B-TP8-DFlash",
 }
+# SGLang scheduler + ATOM model backend (atom-ci.yml), same models and GSM8K
+# references as the native cases. The image must contain ATOM (ATOM_REF build arg).
+ATOM_CASES = [
+    (
+        "Qwen3.8-Flash-TP2-ATOM-MTP",
+        "Qwen3.8-Flash-Next-PTPC-FP8-PLE-BF16",
+        2,
+        "mtp",
+        "launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh",
+        0.985,
+    ),
+    (
+        "Qwen3.8-Flash-TP2-ATOM-Base",
+        "Qwen3.8-Flash-Next-PTPC-FP8-PLE-BF16",
+        2,
+        "base",
+        "launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh",
+        0.980,
+    ),
+    (
+        "Qwen4-35B-TP2-ATOM-MTP",
+        "Qwen4-35B-A3B-PTPC-FP8-PLE-BF16",
+        2,
+        "mtp",
+        "launch_atom_sglang_qwen4_35b_a3b_fp8_mi308x_tp.sh",
+        0.985,
+    ),
+]
+ATOM_CASE_IDS = {case[0] for case in ATOM_CASES}
+# Run only when selected explicitly: apinge/ATOM compat/qwen38-sglang-production-aiter
+# does not serve Qwen4-35B (no qwen4_moe config mapping; fused HC kernels need hidden 2560).
+ATOM_OPT_IN_CASES = {"Qwen4-35B-TP2-ATOM-MTP"}
+SUITES = {"qwen4": CASES, "atom": ATOM_CASES}
+SUITE_TITLES = {"qwen4": "Qwen4", "atom": "ATOM"}
 # R-Fork validates startup and transferred weights; serving cases also test images.
-MULTIMODAL_CASES = {case[0] for case in CASES if case[3] != "rfork"}
+MULTIMODAL_CASES = {case[0] for case in CASES + ATOM_CASES if case[3] != "rfork"}
+
+
+def suite_cases(suite="qwen4"):
+    if suite not in SUITES:
+        raise ValueError(f"Unknown suite: {suite}")
+    return SUITES[suite]
 
 
 def matrix_cases(
@@ -123,9 +163,19 @@ def matrix_cases(
     *,
     include_qwen35_397b=False,
     same_repo_pr=True,
+    suite="qwen4",
 ):
     """Case IDs for the Actions matrix, in CASES order."""
-    ids = [case[0] for case in CASES]
+    if suite == "atom":
+        # The workflow gates ATOM runs (run-atom-ci label, schedule, dispatch).
+        ids = [case[0] for case in ATOM_CASES]
+        unknown = selected - set(ids)
+        if unknown:
+            raise ValueError(f"Unknown cases: {', '.join(sorted(unknown))}")
+        if selected:
+            return [name for name in ids if name in selected]
+        return [name for name in ids if name not in ATOM_OPT_IN_CASES]
+    ids = [case[0] for case in suite_cases(suite)]
     unknown = selected - set(ids)
     if unknown:
         raise ValueError(f"Unknown cases: {', '.join(sorted(unknown))}")
@@ -235,8 +285,13 @@ def http_json(url):
 
 
 def wait_ready(server, url, case, model_path, served_name, timeout):
-    # Qwen3.8 launch scripts run with radix cache enabled (#120), as do DFlash cases.
-    radix_enabled = case[3] == "dflash" or case[0].startswith("Qwen3.8-")
+    # Qwen3.8 launch scripts run with radix cache enabled (#120), as do DFlash cases
+    # and the ATOM launchers (mamba extra_buffer radix cache).
+    radix_enabled = (
+        case[3] == "dflash"
+        or case[0].startswith("Qwen3.8-")
+        or case[0] in ATOM_CASE_IDS
+    )
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if server.poll() is not None:
@@ -381,6 +436,15 @@ REQUIRED_LOG_LINES = {
         ),
     ],
 }
+# SGLang silently falls back to its native model when an external model package fails
+# to import, so every ATOM case must show ATOM building the Qwen4Exp model.
+ATOM_ACTIVATION = (
+    False,
+    r"ATOM model class for Qwen4ExpForConditionalGeneration is <class 'atom\.",
+    "ATOM did not serve the model (silent fallback to native SGLang?)",
+)
+for _case in ATOM_CASES:
+    REQUIRED_LOG_LINES[_case[0]] = [ATOM_ACTIVATION]
 
 
 def check_required_log_lines(path, name, performance_ran):
@@ -912,11 +976,18 @@ def multimodal_status(row):
 
 def summary(output, rows, args, errors):
     pressure_only = getattr(args, "pressure", False)
+    suite = getattr(args, "suite", "qwen4")
     failed = bool(errors or any(row["status"] != "passed" for row in rows))
-    title = "Qwen4 daily pressure" if pressure_only else "Qwen4 evaluation"
+    name = SUITE_TITLES[suite]
+    title = f"{name} daily pressure" if pressure_only else f"{name} evaluation"
     text = f"## {title} — {'Failed' if failed else 'Passed'}\n\n"
     text += f"Cases passed: **{sum(row['status'] == 'passed' for row in rows)}/{len(rows)}**. "
-    text += f"Coverage: {len(rows)}/{len(CASES)} selected cases. "
+    text += f"Coverage: {len(rows)}/{len(suite_cases(suite))} selected cases. "
+    if suite == "atom":
+        text += (
+            "ATOM: each case requires the server log to show ATOM serving the model "
+            "(no silent fallback to native SGLang). "
+        )
     text += (
         "Multimodal: serving cases require assistant text, rocJPEG activation and "
         "successful request-batch decoding; R-Fork checks startup and transferred weights.\n\n"
@@ -997,6 +1068,8 @@ def summarize_ci():
             for name in os.environ.get("CASE_FILTER", "").split(",")
             if name.strip()
         ]
+    suite = os.environ.get("CI_SUITE") or "qwen4"
+    title, prefix = SUITE_TITLES[suite], f"{suite}-results"
     root = Path(os.environ["RUNNER_TEMP"]) / "qwen4-case-results"
     pages = json.loads(
         command(
@@ -1022,17 +1095,17 @@ def summarize_ci():
         if job.get("started_at"):
             attempts.setdefault((name, job["started_at"]), job["run_attempt"])
     rows = []
-    for case in CASES:
+    for case in suite_cases(suite):
         name, baseline = case[0], case[5]
         if selected and name not in selected:
             continue
         row = {"case": name, "baseline": baseline, "status": "not run", "errors": []}
-        job_name = f"Qwen4 ({name})"
+        job_name = f"{title} ({name})"
         job = jobs.get(job_name, {})
         attempt = attempts.get(
             (job_name, job.get("started_at")), job.get("run_attempt", 0)
         )
-        artifact = root / f"qwen4-results-{name}-{attempt}"
+        artifact = root / f"{prefix}-{name}-{attempt}"
         try:
             report = json.loads((artifact / "evaluation/summary.json").read_text())
             result = next(row for row in report["cases"] if row["case"] == name)
@@ -1068,8 +1141,12 @@ def summarize_ci():
     ]
     if os.environ["CASES_RESULT"] == "skipped":
         errors.append(
-            "Qwen4 GPU cases did not run. Fork PRs require the run-qwen4-ci "
-            "(or run-qwen3.5-397b-ci) label."
+            f"{title} GPU cases did not run. "
+            + (
+                "PRs require the run-atom-ci label."
+                if suite == "atom"
+                else "Fork PRs require the run-qwen4-ci (or run-qwen3.5-397b-ci) label."
+            )
         )
     output = root.parent / "qwen4-summary"
     output.mkdir(exist_ok=True)
@@ -1079,6 +1156,7 @@ def summarize_ci():
         argparse.Namespace(
             smoke=os.environ.get("SMOKE") == "true",
             pressure=os.environ.get("DAILY_PRESSURE") == "true",
+            suite=suite,
         ),
         errors,
     )
@@ -1092,10 +1170,15 @@ def summarize_ci():
 def run(args):
     pressure = getattr(args, "pressure", False)
     selected = {name.strip() for name in args.case.split(",") if name.strip()}
-    unknown = selected - {case[0] for case in CASES}
+    available = suite_cases(getattr(args, "suite", "qwen4"))
+    unknown = selected - {case[0] for case in available}
     if unknown:
         raise ValueError(f"Unknown cases: {', '.join(sorted(unknown))}")
-    cases = [case for case in CASES if not selected or case[0] in selected]
+    cases = [
+        case
+        for case in available
+        if case[0] in selected or (not selected and case[0] not in ATOM_OPT_IN_CASES)
+    ]
     output = Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):
@@ -1188,6 +1271,9 @@ def install():
     """Install candidate sources over the pinned image's runtime, during Docker build."""
     pip = [sys.executable, "-m", "pip"]
     env = {**os.environ, "AITER_USE_SYSTEM_TRITON": "1", "PYTHONPATH": ""}
+    # Present only in ATOM CI images (Dockerfile.ci ATOM_REF build argument).
+    atom = Path("/ci/atom")
+    with_atom = atom.is_dir()
 
     def packages():
         return {
@@ -1197,6 +1283,8 @@ def install():
 
     before = packages()
     managed = {"sglang", "sgl-kernel", "sglang-kernel", "amd-aiter", "pyhip"}
+    if with_atom:
+        managed.add("atom")
     subprocess.run(pip + ["uninstall", "-y", *sorted(managed)], check=True, env=env)
     for path in (Path("/ci/aiter"), Path("/ci/pyhip")):
         subprocess.run(
@@ -1271,11 +1359,33 @@ def install():
             after[name], prereleases=True
         ):
             raise RuntimeError(f"Unsatisfied HIP requirement: {requirement}")
-    for name, path in (
+    sources = [
         ("sglang", ROOT),
         ("aiter", Path("/ci/aiter")),
         ("pyhip", Path("/ci/pyhip")),
-    ):
+    ]
+    if with_atom:
+        # --no-deps keeps the base runtime (ATOM pins a newer Transformers); the
+        # Rust mesh is not used by the SGLang plugin.
+        subprocess.run(
+            pip + ["install", "--no-deps", "--no-build-isolation", "-e", str(atom)],
+            check=True,
+            env={**env, "ATOM_MESH_BUILD": "0"},
+        )
+        plugin = command(
+            [
+                sys.executable,
+                "-c",
+                "from importlib.metadata import entry_points; "
+                "print(*[e.value for e in entry_points(group='sglang.srt.plugins') "
+                "if e.name == 'atom_sglang'])",
+            ],
+            env=env,
+        )
+        if plugin != "atom.plugin.sglang.register:register_plugin":
+            raise RuntimeError(f"ATOM SGLang plugin entry point is missing: {plugin!r}")
+        sources.append(("atom", atom))
+    for name, path in sources:
         origin = command(
             [
                 sys.executable,
@@ -1297,15 +1407,10 @@ def install():
     write_json(
         "/ci/build.json",
         {
-            "packages": after,
+            "packages": packages(),
             "sources": {
                 name: command(["git", "-C", str(path), "rev-parse", "HEAD"])
-                for name, path in (
-                    ("sglang", ROOT),
-                    ("aiter", Path("/ci/aiter")),
-                    ("pyhip", Path("/ci/pyhip")),
-                    ("client", Path("/ci/client")),
-                )
+                for name, path in sources + [("client", Path("/ci/client"))]
             },
         },
     )
@@ -1317,6 +1422,12 @@ def main():
         "command", nargs="?", choices=("run", "install", "summarize"), default="run"
     )
     parser.add_argument("--output", default="qwen4-results")
+    parser.add_argument(
+        "--suite",
+        choices=sorted(SUITES),
+        default=os.environ.get("CI_SUITE") or "qwen4",
+        help="Case set: native SGLang Qwen4 cases or SGLang + ATOM cases",
+    )
     parser.add_argument(
         "--case", default="", help="Comma-separated case IDs; empty runs all cases"
     )

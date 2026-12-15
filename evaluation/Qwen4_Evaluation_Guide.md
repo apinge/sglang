@@ -124,7 +124,9 @@ bash evaluation/launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh
 ```
 
 This launcher explicitly selects `SGLANG_PLUGINS=atom_sglang` and sets both external model and
-multimodal processor packages to `atom.plugin.sglang.models`.
+multimodal processor packages to `atom.plugin.sglang.models`. `MODEL_PATH`, `SERVED_MODEL_NAME`,
+`HOST`, `PORT`, `TP_SIZE`, `MTP` (default `1`; `0` serves the target model only) and `LOG_FILE`
+override its defaults, and extra arguments are passed to the server. The ATOM CI cases below use it.
 
 For **pure SGLang** evaluation, including Qwen3.5 and Qwen3.8, add the following to each native
 launch script **before any Python process starts**, including preflight checks:
@@ -520,4 +522,12 @@ rocJPEG request-batch decoding, including in daily pressure runs.
 - Pressure uses `benchmark_example-20261013-363695ea/concurrency/run.sh` with `LLM_AUTO_SEQ_SIGMA=4`. Qwen3.8 uses `tk_in:12000,tk_out:350,conc:1-2-4-8-12-16-32`; Qwen3.5 uses `tk_in:8000,tk_out:500,conc:1-2-4-8-12-16-32`. Fixed concurrency levels use 8, 8, 8, 16, 32, 32, and 64 main requests respectively, with repost warmups disabled.
 - CI checks the complete server log for error, core-dump, segmentation-fault, and GPU memory-access-fault markers. Matches fail the case. The daily summary shows each case's status, multimodal status, and any failure messages. The original `server.log`, pressure console log, and multimodal response are retained for debugging.
 - To run one pressure case locally, add `--pressure` to the driver command. `--smoke --pressure` runs two requests at concurrency one. The CI image adds the pinned concurrency-client packages without upgrading the serving runtime;
+
+### ATOM CI
+- `.github/workflows/atom-ci.yml` (**ATOM MI308X CI**) runs SGLang with the ATOM model backend on the same harness, image recipe, models, evaluation scripts and GSM8K references. PRs run it only with the `run-atom-ci` label (otherwise the workflow is skipped); it also runs daily at **06:00 China time** and on manual dispatch.
+- Each run resolves [apinge/ATOM `compat/qwen38-sglang-production-aiter`](https://github.com/apinge/ATOM/tree/compat/qwen38-sglang-production-aiter) (or the `atom_ref` input) once, like AITER and pyhip. `evaluation/Dockerfile.ci` installs it with `--build-arg ATOM_REF=<sha>` (`--no-deps`, `ATOM_MESH_BUILD=0`); without the argument the image has no ATOM, as for Qwen4 CI.
+- Default cases: `Qwen3.8-Flash-TP2-ATOM-MTP` (98.5%) and `Qwen3.8-Flash-TP2-ATOM-Base` (98.0%), using `launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh` with `MTP=1` / `MTP=0`. Each runs the Qwen3.8 performance workload (12,000 / 350 tokens, concurrency 1), GSM8K, and the multimodal smoke test with rocJPEG.
+- SGLang silently serves its native model when an external model package fails to import, so every ATOM case also fails unless `server.log` shows `ATOM model class for Qwen4ExpForConditionalGeneration is <class 'atom....'>`.
+- `Qwen4-35B-TP2-ATOM-MTP` (98.5%, `launch_atom_sglang_qwen4_35b_a3b_fp8_mi308x_tp.sh`) runs only when selected with the `case` input. The ATOM compat branch does not serve Qwen4-35B yet: it does not map the `qwen4_moe` config, and its fused HC kernels require hidden size 2560.
+- Each case job has a 90-minute timeout (ATOM's Triton GDN kernels autotune during server warmup). The final **ATOM CI** job publishes the summary. Run the cases locally with an ATOM image: `python3 scripts/ci/qwen4_ci.py --suite atom [--case <ID>]`.
 </details>
