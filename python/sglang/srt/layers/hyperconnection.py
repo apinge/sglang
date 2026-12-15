@@ -6,6 +6,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
+from sglang.kernels.ops.gemm.hc_mix_decode import hc_mix_decode, hc_mix_decode_supported
+from sglang.srt.environ import envs
+
+_HC_MIX_DECODE = envs.SGLANG_HC_MIX_DECODE.get()
+_HC_MIX_DECODE_MAX_ROWS = envs.SGLANG_HC_MIX_DECODE_MAX_ROWS.get()
+_HC_COMBINE_NORM_MAX_ROWS = 128 if envs.SGLANG_QWEN4_FUSE_LAYER_HC_NORM.get() else 32
 
 
 class HyperConnectionConfig(msgspec.Struct, frozen=True):
@@ -334,6 +340,24 @@ class GatedResidual(HyperConnectionBase):
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
+        elif (
+            _HC_MIX_DECODE
+            and hyper_input_normed.shape[0] <= _HC_MIX_DECODE_MAX_ROWS
+            and hc_mix_decode_supported(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+            )
+        ):
+            mixed_input = hc_mix_decode(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+            )
         elif fused_hc_mix_supported(
             hyper_input_normed,
             self.input_mix_weight_down.weight,
@@ -408,9 +432,8 @@ class GatedResidual(HyperConnectionBase):
             torch.version.hip is not None
             and block_output.is_cuda
             and next_norm.group_size == self.hidden_size
-            # MI308X: 3.5-4.5 us at 1-32 rows versus 7.5-8.5 us separately.
-            # At 128+ rows the existing combine and norm are faster.
-            and 0 < hyper_input.shape[0] <= 32
+            # MI308X, graph-timed: 4.4-11 us at 1-128 rows versus 9-15 us separately.
+            and 0 < hyper_input.shape[0] <= _HC_COMBINE_NORM_MAX_ROWS
             and self.block_inject_weight.weight.dtype == block_output.dtype
             and next_norm.weight.dtype == block_output.dtype
             and hc_combine_norm_supported(

@@ -555,3 +555,148 @@ def apply_aiter_small_moe_sort_patch() -> None:
     fm._moe_sorting_impl = sorting_impl_wrapper
     fm.fused_dynamic_mxfp8_quant_moe_sort = mx_quant_wrapper
     logger.info("aiter small-batch MoE sorting patch applied")
+
+
+# gfx942 graph-timed per sort, 257 experts x topk 9: opus 14-27 us for M <= 24 but ~7 us for
+# M 28-256; FlyDSL 4.4-9 us for M <= 24 and faster again from M ~1024; the compact Triton
+# sort above is ~2-4 us while M * topk <= 64.
+_GFX942_FLYDSL_MAX_M = 24
+_GFX942_FLYDSL_MIN_M = 1024
+
+
+@functools.cache
+def apply_aiter_moe_sort_dispatch_patch_gfx942() -> None:
+    """Route aiter.fused_moe's moe_sorting by token count on gfx942 (all three keep aiter's layout)."""
+    if is_gfx95_supported():
+        return
+    try:
+        import aiter.fused_moe as fm
+        from aiter.ops.flydsl.utils import is_flydsl_available
+
+        orig_moe_sorting = fm.moe_sorting
+        flydsl_ok = is_flydsl_available()
+    except (ImportError, AttributeError) as exc:
+        logger.info("aiter gfx942 MoE sort dispatch patch not applied: %s", exc)
+        return
+
+    @functools.wraps(orig_moe_sorting)
+    def moe_sorting_wrapper(
+        topk_ids,
+        topk_weights,
+        num_experts,
+        model_dim,
+        moebuf_dtype,
+        block_size=fm.BLOCK_SIZE_M,
+        expert_mask=None,
+        num_local_tokens=None,
+        dispatch_policy=0,
+        return_local_topk_ids=False,
+        accumulate=True,
+        flat=False,
+        output_aux=False,
+    ):
+        m, topk = topk_ids.shape
+        plain = (
+            not return_local_topk_ids
+            and not flat
+            and not output_aux
+            and dispatch_policy == 0
+        )
+        if (
+            plain
+            and accumulate
+            and m * topk <= 64
+            and m * topk <= 2 * int(block_size)
+            and _small_sort_supported(
+                topk_ids, int(block_size), expert_mask, num_local_tokens
+            )
+        ):
+            device = topk_ids.device
+            padded = int(topk_ids.numel() + num_experts * block_size - topk)
+            sorted_ids = torch.empty(padded, dtype=torch.int32, device=device)
+            sorted_weights = torch.empty(padded, dtype=torch.float32, device=device)
+            sorted_expert_ids = torch.empty(
+                (padded + block_size - 1) // block_size,
+                dtype=torch.int32,
+                device=device,
+            )
+            num_valid_ids = torch.empty(2, dtype=torch.int32, device=device)
+            moe_buf = torch.empty((m, model_dim), dtype=moebuf_dtype, device=device)
+            _run_small_sort(
+                topk_ids,
+                topk_weights,
+                sorted_ids,
+                sorted_weights,
+                sorted_expert_ids,
+                num_valid_ids,
+                moe_buf,
+                int(block_size),
+                None,
+                int(num_experts),
+            )
+            return sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, moe_buf
+        if (
+            plain
+            and flydsl_ok
+            and (m <= _GFX942_FLYDSL_MAX_M or m >= _GFX942_FLYDSL_MIN_M)
+        ):
+            return fm._flydsl_moe_sorting(
+                topk_ids,
+                topk_weights,
+                num_experts,
+                model_dim,
+                moebuf_dtype,
+                block_size,
+                expert_mask,
+                num_local_tokens,
+                accumulate=accumulate,
+            )
+        return orig_moe_sorting(
+            topk_ids,
+            topk_weights,
+            num_experts,
+            model_dim,
+            moebuf_dtype,
+            block_size=block_size,
+            expert_mask=expert_mask,
+            num_local_tokens=num_local_tokens,
+            dispatch_policy=dispatch_policy,
+            return_local_topk_ids=return_local_topk_ids,
+            accumulate=accumulate,
+            flat=flat,
+            output_aux=output_aux,
+        )
+
+    fm.moe_sorting = moe_sorting_wrapper
+    logger.info("aiter gfx942 MoE sort dispatch patch applied")
+
+
+def untuned_moe_block_m(token: int, topk: int, expert: int, inter_dim: int) -> int:
+    """M tile for aiter's untuned 2-stage MoE, from the routed tokens per expert.
+
+    aiter's get_block_size_M balances CU rounds over the expert-padded grid and ignores
+    that most tiles are empty; for 257 experts it picks 128-row tiles for 9-32 and >= 129
+    tokens. Graph-timed on MI308X (bf16, hidden 2048, topk 9), 128-row tiles never win:
+    32-row tiles are 2-3x faster while experts see <= 32 tokens on average (up to ~512
+    when inter_dim per rank is < 512), 64-row tiles are 2-10% faster than 128 above that.
+    """
+    per_expert = token * topk / expert
+    if per_expert <= 32 or (inter_dim < 512 and per_expert <= 512):
+        return 32
+    return 64
+
+
+@functools.cache
+def apply_aiter_moe_untuned_block_m_patch() -> None:
+    """Use untuned_moe_block_m for aiter MoE shapes without a tuned config (e.g. bf16)."""
+    try:
+        import aiter.fused_moe as fm
+    except ImportError as exc:
+        logger.info("aiter untuned MoE block_m patch not applied: %s", exc)
+        return
+    if not hasattr(fm, "get_block_size_M"):
+        logger.info("aiter untuned MoE block_m patch not applied: no get_block_size_M")
+        return
+    fm.get_block_size_M = untuned_moe_block_m
+    fm.get_2stage_cfgs.cache_clear()
+    logger.info("aiter untuned MoE block_m patch applied")
