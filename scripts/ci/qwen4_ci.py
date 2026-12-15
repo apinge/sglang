@@ -141,9 +141,6 @@ ATOM_CASES = [
     ),
 ]
 ATOM_CASE_IDS = {case[0] for case in ATOM_CASES}
-# Run only when selected explicitly: apinge/ATOM compat/qwen38-sglang-production-aiter
-# does not serve Qwen4-35B (no qwen4_moe config mapping; fused HC kernels need hidden 2560).
-ATOM_OPT_IN_CASES = {"Qwen4-35B-TP2-ATOM-MTP"}
 SUITES = {"qwen4": CASES, "atom": ATOM_CASES}
 SUITE_TITLES = {"qwen4": "Qwen4", "atom": "ATOM"}
 # R-Fork validates startup and transferred weights; serving cases also test images.
@@ -172,9 +169,7 @@ def matrix_cases(
         unknown = selected - set(ids)
         if unknown:
             raise ValueError(f"Unknown cases: {', '.join(sorted(unknown))}")
-        if selected:
-            return [name for name in ids if name in selected]
-        return [name for name in ids if name not in ATOM_OPT_IN_CASES]
+        return [name for name in ids if not selected or name in selected]
     ids = [case[0] for case in suite_cases(suite)]
     unknown = selected - set(ids)
     if unknown:
@@ -1174,11 +1169,7 @@ def run(args):
     unknown = selected - {case[0] for case in available}
     if unknown:
         raise ValueError(f"Unknown cases: {', '.join(sorted(unknown))}")
-    cases = [
-        case
-        for case in available
-        if case[0] in selected or (not selected and case[0] not in ATOM_OPT_IN_CASES)
-    ]
+    cases = [case for case in available if not selected or case[0] in selected]
     output = Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):

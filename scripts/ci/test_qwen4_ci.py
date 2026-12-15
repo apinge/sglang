@@ -743,15 +743,10 @@ def test_wait_ready_radix_cache_expectation(
 
 def test_atom_suite_is_separate_from_the_qwen4_cases():
     atom = [case[0] for case in ci.ATOM_CASES]
-    default = [name for name in atom if name not in ci.ATOM_OPT_IN_CASES]
-    assert default and ci.ATOM_OPT_IN_CASES <= set(atom)
     for event in ("pull_request", "schedule", "workflow_dispatch"):
-        assert ci.matrix_cases(set(), event, suite="atom") == default
+        assert ci.matrix_cases(set(), event, suite="atom") == atom
         assert not set(ci.matrix_cases(set(), event)) & set(atom)
-    # Opt-in cases run only when selected.
-    assert ci.matrix_cases(
-        set(ci.ATOM_OPT_IN_CASES), "workflow_dispatch", suite="atom"
-    ) == [name for name in atom if name in ci.ATOM_OPT_IN_CASES]
+    assert ci.matrix_cases({atom[-1]}, "pull_request", suite="atom") == atom[-1:]
     # Native and ATOM case IDs are not interchangeable between suites.
     with pytest.raises(ValueError, match="Unknown cases"):
         ci.matrix_cases({ci.CASES[0][0]}, "schedule", suite="atom")

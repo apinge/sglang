@@ -13,8 +13,11 @@ on:
       sglang_ref:
         description: 'SGLang ref; empty uses this workflow ref'
         type: string
+      atom_repository:
+        description: 'ATOM repository; empty uses apinge/ATOM'
+        type: string
       atom_ref:
-        description: 'apinge/ATOM ref; empty uses compat/qwen38-sglang-production-aiter'
+        description: 'ATOM ref; empty uses compat/qwen38-sglang-production-aiter'
         type: string
       aiter_ref:
         description: 'AITER ref; empty uses qwen38-flash-next-dev'
@@ -55,12 +58,14 @@ jobs:
       harness_sha: ${{ steps.sources.outputs.harness_sha }}
       sglang_repository: ${{ steps.sources.outputs.sglang_repository }}
       sglang_sha: ${{ steps.sources.outputs.sglang_sha }}
+      atom_repository: ${{ steps.sources.outputs.atom_repository }}
       atom_sha: ${{ steps.sources.outputs.atom_sha }}
       aiter_sha: ${{ steps.sources.outputs.aiter_sha }}
       pyhip_sha: ${{ steps.sources.outputs.pyhip_sha }}
     env:
       SGLANG_REPOSITORY: ${{ !inputs.sglang_ref && github.event.pull_request.head.repo.full_name || github.repository }}
       SGLANG_REF: ${{ inputs.sglang_ref || github.event.pull_request.head.sha || github.sha }}
+      ATOM_REPOSITORY: ${{ inputs.atom_repository || 'apinge/ATOM' }}
       ATOM_REF: ${{ inputs.atom_ref || 'compat/qwen38-sglang-production-aiter' }}
       AITER_REF: ${{ inputs.aiter_ref || 'qwen38-flash-next-dev' }}
       PYHIP_REF: ${{ inputs.pyhip_ref || 'dev' }}
@@ -85,7 +90,7 @@ jobs:
       - name: Checkout ATOM to freeze its revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: apinge/ATOM
+          repository: ${{ env.ATOM_REPOSITORY }}
           ref: ${{ env.ATOM_REF }}
           path: atom-source
           persist-credentials: false
@@ -136,6 +141,7 @@ jobs:
           outputs = {
               **revisions,
               "sglang_repository": os.environ["SGLANG_REPOSITORY"],
+              "atom_repository": os.environ["ATOM_REPOSITORY"],
               "matrix": json.dumps({"case": cases}),
           }
           with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
@@ -190,12 +196,14 @@ jobs:
           fi
       - name: Build case image with ATOM using the pinned sources and Docker cache
         env:
+          ATOM_REPOSITORY: ${{ needs.validate.outputs.atom_repository }}
           ATOM_REF: ${{ needs.validate.outputs.atom_sha }}
           AITER_REF: ${{ needs.validate.outputs.aiter_sha }}
           PYHIP_REF: ${{ needs.validate.outputs.pyhip_sha }}
         run: |
           docker build --builder default --pull=false --network=host --progress=plain --build-arg "AITER_REF=$AITER_REF" \
-            --build-arg "PYHIP_REF=$PYHIP_REF" --build-arg "ATOM_REF=$ATOM_REF" \
+            --build-arg "PYHIP_REF=$PYHIP_REF" \
+            --build-arg "ATOM_REPOSITORY=$ATOM_REPOSITORY" --build-arg "ATOM_REF=$ATOM_REF" \
             --build-arg "BASE_IMAGE=$BASE_IMAGE" --build-arg SGLANG_SOURCE=candidate \
             -f evaluation/Dockerfile.ci -t "$IMAGE" . \
             2>&1 | tee "$RESULTS/build.log"

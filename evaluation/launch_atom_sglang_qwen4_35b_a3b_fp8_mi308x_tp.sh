@@ -2,8 +2,8 @@
 # Qwen4-35B-A3B PTPC FP8, SGLang scheduler + ATOM model backend; MI308X pure TP2 with BF16 MTP.
 # SGLang maps the checkpoint's Qwen4MoeForConditionalGeneration onto
 # Qwen4ExpForConditionalGeneration, which ATOM serves with the Qwen3.8 ATOM launcher settings.
-# Needs an ATOM revision that supports Qwen4-35B: compat/qwen38-sglang-production-aiter
-# does not map the qwen4_moe config and its fused HC kernels require hidden size 2560.
+# Needs ATOM with Qwen4-35B support (ROCm/ATOM #4160: qwen4_moe config aliases and the
+# hidden-2048 hyper-connection row kernel).
 # ATOM has no KV FP4 round trip, so the native launcher's kv_fp4_quant override is not
 # needed; a text_config JSON override also replaces the config ATOM loads weights with.
 # Launch: bash evaluation/launch_atom_sglang_qwen4_35b_a3b_fp8_mi308x_tp.sh
