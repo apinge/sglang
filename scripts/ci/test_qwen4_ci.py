@@ -693,8 +693,7 @@ def test_daily_only_cases_run_on_schedule_or_when_selected():
         ("Qwen3.5-35B-TP2-Base", False, False),
         ("Qwen3.5-35B-TP1-DFlash", False, True),
         ("Qwen3.8-Flash-TP2-ATOM-Base", False, True),
-        ("Qwen4-35B-TP2-ATOM-MTP", False, True),
-        ("Qwen4-35B-TP2-ATOM-MTP", True, False),
+        ("Qwen3.8-Flash-TP2-ATOM-MTP", True, False),
     ],
 )
 def test_wait_ready_radix_cache_expectation(

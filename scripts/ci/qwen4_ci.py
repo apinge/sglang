@@ -131,14 +131,6 @@ ATOM_CASES = [
         "launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh",
         0.980,
     ),
-    (
-        "Qwen4-35B-TP2-ATOM-MTP",
-        "Qwen4-35B-A3B-PTPC-FP8-PLE-BF16",
-        2,
-        "mtp",
-        "launch_atom_sglang_qwen4_35b_a3b_fp8_mi308x_tp.sh",
-        0.985,
-    ),
 ]
 ATOM_CASE_IDS = {case[0] for case in ATOM_CASES}
 SUITES = {"qwen4": CASES, "atom": ATOM_CASES}

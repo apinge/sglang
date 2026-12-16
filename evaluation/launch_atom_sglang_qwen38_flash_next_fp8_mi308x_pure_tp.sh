@@ -2,8 +2,8 @@
 # Qwen3.8 Flash Next PTPC FP8, SGLang scheduler + ATOM model backend.
 # MI308X GPUs 0,1, pure TP2 (EP1), with BF16 MTP (MTP=0 serves the target model only).
 # Launch: bash /opt/sglang/evaluation/launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh
-# CI and launch_atom_sglang_qwen4_35b_a3b_fp8_mi308x_tp.sh override MODEL_PATH, SERVED_MODEL_NAME,
-# HOST, PORT, TP_SIZE, MTP and LOG_FILE; extra arguments are passed to the server.
+# CI overrides MODEL_PATH, SERVED_MODEL_NAME, HOST, PORT, TP_SIZE, MTP and LOG_FILE;
+# extra arguments are passed to the server.
 set -euo pipefail
 
 
