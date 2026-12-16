@@ -692,12 +692,14 @@ def test_daily_only_cases_run_on_schedule_or_when_selected():
         ("Qwen3.5-35B-TP2-Base", True, True),
         ("Qwen3.5-35B-TP2-Base", False, False),
         ("Qwen3.5-35B-TP1-DFlash", False, True),
+        ("Qwen3.8-Flash-TP2-ATOM-Base", False, True),
+        ("Qwen3.8-Flash-TP2-ATOM-MTP", True, False),
     ],
 )
 def test_wait_ready_radix_cache_expectation(
     monkeypatch, tmp_path, case_name, disable_radix_cache, expected_ok
 ):
-    case = next(c for c in ci.CASES if c[0] == case_name)
+    case = next(c for c in ci.CASES + ci.ATOM_CASES if c[0] == case_name)
     model_path = tmp_path / case[1]
     served_name = f"qwen4-{case_name}"
     spec_algo = {"base": None, "dflash": "DFLASH", "mtp": "EAGLE", "rfork": None}[
@@ -737,3 +739,83 @@ def test_wait_ready_radix_cache_expectation(
                 FakeServer(), "http://127.0.0.1:7080", case, model_path, served_name, 5
             )
 
+
+def test_atom_suite_is_separate_from_the_qwen4_cases():
+    atom = [case[0] for case in ci.ATOM_CASES]
+    for event in ("pull_request", "schedule", "workflow_dispatch"):
+        assert ci.matrix_cases(set(), event, suite="atom") == atom
+        assert not set(ci.matrix_cases(set(), event)) & set(atom)
+    assert ci.matrix_cases({atom[-1]}, "pull_request", suite="atom") == atom[-1:]
+    # Native and ATOM case IDs are not interchangeable between suites.
+    with pytest.raises(ValueError, match="Unknown cases"):
+        ci.matrix_cases({ci.CASES[0][0]}, "schedule", suite="atom")
+    with pytest.raises(ValueError, match="Unknown cases"):
+        ci.matrix_cases({atom[0]}, "schedule")
+
+
+ATOM_ACTIVATION_LOG = (
+    "[TP0] ATOM model class for Qwen4ExpForConditionalGeneration is "
+    "<class 'atom.models.qwen4_exp.Qwen4ExpForConditionalGeneration'>\n"
+)
+
+
+@pytest.mark.parametrize("case_id", sorted(ci.ATOM_CASE_IDS))
+@pytest.mark.parametrize(
+    "log",
+    [
+        ATOM_ACTIVATION_LOG,
+        # SGLang swallows the plugin import error and serves its native model.
+        "Ignore import error when loading atom.plugin.sglang.models.qwen4_exp: "
+        "cannot import name 'x' from 'aiter'\n",
+    ],
+)
+def test_atom_cases_require_atom_to_serve_the_model(tmp_path, case_id, log):
+    path = tmp_path / "server.log"
+    path.write_text(log)
+    if log == ATOM_ACTIVATION_LOG:
+        ci.check_required_log_lines(path, case_id, performance_ran=False)
+    else:
+        with pytest.raises(ValueError, match="ATOM did not serve the model"):
+            ci.check_required_log_lines(path, case_id, performance_ran=False)
+
+
+def test_atom_summary_reads_atom_jobs_and_artifacts(tmp_path, monkeypatch):
+    case, baseline = ci.ATOM_CASES[0][0], ci.ATOM_CASES[0][5]
+    job = {
+        "name": f"ATOM ({case})",
+        "run_attempt": 1,
+        "started_at": "2026-12-15T07:00:00Z",
+        "conclusion": "success",
+    }
+    monkeypatch.setattr(
+        ci, "command", lambda *args, **kwargs: json.dumps([{"jobs": [job]}])
+    )
+    for key, value in {
+        "CI_SUITE": "atom",
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_REPOSITORY": "apinge/sglang",
+        "GITHUB_RUN_ID": "1",
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "step-summary.md"),
+        "CASE_MATRIX": json.dumps({"case": [case]}),
+        "VALIDATION_RESULT": "success",
+        "CASES_RESULT": "success",
+    }.items():
+        monkeypatch.setenv(key, value)
+    directory = (
+        tmp_path / "qwen4-case-results" / f"atom-results-{case}-1" / "evaluation"
+    )
+    directory.mkdir(parents=True)
+    row = dict(
+        case=case,
+        baseline=baseline,
+        status="passed",
+        errors=[],
+        accuracy={"score": 0.99},
+        multimodal={"status": "passed", "rocjpeg": "on"},
+    )
+    args = argparse.Namespace(smoke=False, pressure=False, suite="atom")
+    ci.summary(directory, [row], args, [])
+    assert ci.summarize_ci() == 0
+    rendered = (tmp_path / "qwen4-summary/summary.md").read_text()
+    assert rendered.startswith("## ATOM evaluation — Passed")
+    assert f"Coverage: 1/{len(ci.ATOM_CASES)}" in rendered

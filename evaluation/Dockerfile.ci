@@ -30,6 +30,16 @@ RUN git init /ci/pyhip && \
     git -C /ci/pyhip fetch --depth=1 origin "$PYHIP_REF" && \
     git -C /ci/pyhip checkout --detach FETCH_HEAD && \
     git -C /ci/pyhip submodule update --init --recursive
+# ATOM CI only (atom-ci.yml): the ATOM model backend for the SGLang plugin cases.
+# Empty for Qwen4 CI images, which serve native SGLang models.
+ARG ATOM_REPOSITORY=apinge/ATOM
+ARG ATOM_REF=
+RUN if [ -n "$ATOM_REF" ]; then \
+      git init /ci/atom && \
+      git -C /ci/atom remote add origin "https://github.com/${ATOM_REPOSITORY}.git" && \
+      git -C /ci/atom fetch --depth=1 origin "$ATOM_REF" && \
+      git -C /ci/atom checkout --detach FETCH_HEAD; \
+    fi
 RUN git init /ci/client && \
     git -C /ci/client remote add origin https://github.com/apinge/sglang.git && \
     git -C /ci/client fetch --depth=1 origin e41e8cf0a07b9e2759806ce9f6a060ef50abe656 && \
