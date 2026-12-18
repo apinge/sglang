@@ -72,7 +72,7 @@ command=(
   --no-ple-offload-embedding
   --reasoning-parser qwen3 --tool-call-parser qwen3_coder
   --context-length "${CONTEXT_LENGTH:-262144}"
-  --chunked-prefill-size "${CHUNKED_PREFILL_SIZE:-32768}"
+  --chunked-prefill-size "${CHUNKED_PREFILL_SIZE:-16384}"
   --mem-fraction-static "${MEM_FRACTION_STATIC:-0.85}"
   --max-running-requests "${MAX_RUNNING_REQUESTS:-32}"
   --cuda-graph-max-bs-decode "${CUDA_GRAPH_MAX_BS_DECODE:-32}"
