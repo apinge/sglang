@@ -11,6 +11,8 @@ export SGLANG_PLUGINS=none
 unset SGLANG_EXTERNAL_MODEL_PACKAGE
 unset SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE
 
+source "$(dirname -- "${BASH_SOURCE[0]}")/setup_native_aiter.sh" python3
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 MODEL_PATH="${MODEL_PATH:-/models/Qwen3.8-Flash-Next-PTPC-FP8-PLE-BF16}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-Qwen/Qwen3.8-Flash-Next-PTPC-FP8-PLE-BF16}"
