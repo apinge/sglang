@@ -146,8 +146,8 @@ printf 'GR read: installed PyHIP enabled=%s; TP=%s; AITER_MOE_PADDING_SIZE=%s; L
   "${SGLANG_GR_READ_FLYDSL}" "${TP_SIZE}" "${AITER_MOE_PADDING_SIZE}" \
   "${LINEAR_ATTN_PREFILL_BACKEND}"
 printf 'SSM state dtype: %s (extra CLI arguments may override script defaults)\n' "${MAMBA_SSM_DTYPE}"
-export CUDA_VISIBLE_DEVICES=6,7
-export HIP_VISIBLE_DEVICES=6,7
+# export CUDA_VISIBLE_DEVICES=4,5,6,7
+# export HIP_VISIBLE_DEVICES=4,5,6,7
 command=(
   "${SERVER_PYTHON:-python}" -m sglang.launch_server
   --model-path "${MODEL_PATH}"
