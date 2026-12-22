@@ -248,10 +248,17 @@ class AiterRunnerCore(MoeRunnerCore):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         from sglang.kernels.ops.moe.moe_sorting_small import (
+            apply_aiter_moe_sort_dispatch_patch_gfx942,
+            apply_aiter_moe_untuned_block_m_patch,
             apply_aiter_small_moe_sort_patch,
         )
+        from sglang.srt.environ import envs
 
         apply_aiter_small_moe_sort_patch()
+        if envs.SGLANG_AITER_MOE_SORT_DISPATCH_GFX942.get():
+            apply_aiter_moe_sort_dispatch_patch_gfx942()
+        if envs.SGLANG_AITER_MOE_UNTUNED_BLOCK_M.get():
+            apply_aiter_moe_untuned_block_m_patch()
 
     def run(
         self,

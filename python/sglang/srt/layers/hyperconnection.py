@@ -6,6 +6,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
+from sglang.kernels.ops.gemm.hc_mix_decode import hc_mix_decode, hc_mix_decode_supported
+from sglang.srt.environ import envs
+
+_HC_MIX_DECODE = envs.SGLANG_HC_MIX_DECODE.get()
+_HC_MIX_DECODE_MAX_ROWS = envs.SGLANG_HC_MIX_DECODE_MAX_ROWS.get()
+_HC_COMBINE_NORM_MAX_ROWS = 128 if envs.SGLANG_QWEN4_FUSE_LAYER_HC_NORM.get() else 32
 
 
 class HyperConnectionConfig(msgspec.Struct, frozen=True):
@@ -259,7 +265,9 @@ class GatedResidual(HyperConnectionBase):
             raise ValueError("GR checkpoint weight shape mismatch")
         param.copy_(loaded_weight)
 
-    def mix(self, hyper_input: torch.Tensor):
+    def mix(
+        self, hyper_input: torch.Tensor, *, normalized: Optional[torch.Tensor] = None
+    ):
         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
         if hyper_input.shape[0] == 0:
             mixed_input = hyper_input.new_empty(
@@ -267,7 +275,9 @@ class GatedResidual(HyperConnectionBase):
             )
             return mixed_input, (hyper_input, hyper_input)
 
-        if self.config.hc_per_branch_norm:
+        if normalized is not None:
+            hyper_input_normed = normalized
+        elif self.config.hc_per_branch_norm:
             hyper_input_normed = self.hc_norm(hyper_input)
         else:
             hyper_input_normed = self.hc_norm(
@@ -330,6 +340,24 @@ class GatedResidual(HyperConnectionBase):
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
+        elif (
+            _HC_MIX_DECODE
+            and hyper_input_normed.shape[0] <= _HC_MIX_DECODE_MAX_ROWS
+            and hc_mix_decode_supported(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+            )
+        ):
+            mixed_input = hc_mix_decode(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+            )
         elif fused_hc_mix_supported(
             hyper_input_normed,
             self.input_mix_weight_down.weight,
@@ -386,6 +414,43 @@ class GatedResidual(HyperConnectionBase):
             self.hidden_size,
             out=out[rows],
         )
+
+    def combine_and_normalize(
+        self,
+        block_output: torch.Tensor,
+        residuals,
+        next_norm: GroupedGemmaRMSNorm,
+    ):
+        """Fuse the next HC norm only where no PLE/residual update intervenes."""
+        from sglang.srt.layers.hc_triton import (
+            hc_combine_norm,
+            hc_combine_norm_supported,
+        )
+
+        hyper_input, hyper_input_normed = residuals
+        if (
+            torch.version.hip is not None
+            and block_output.is_cuda
+            and next_norm.group_size == self.hidden_size
+            # MI308X, graph-timed: 4.4-11 us at 1-128 rows versus 9-15 us separately.
+            and 0 < hyper_input.shape[0] <= _HC_COMBINE_NORM_MAX_ROWS
+            and self.block_inject_weight.weight.dtype == block_output.dtype
+            and next_norm.weight.dtype == block_output.dtype
+            and hc_combine_norm_supported(
+                block_output, hyper_input, hyper_input_normed, self.hidden_size
+            )
+        ):
+            return hc_combine_norm(
+                block_output,
+                hyper_input,
+                hyper_input_normed,
+                self.block_inject_weight.weight,
+                next_norm.weight,
+                next_norm.variance_epsilon,
+                self.hc_count,
+                self.hidden_size,
+            )
+        return self.combine(block_output, residuals), None
 
     def combine(self, block_output: torch.Tensor, residuals) -> torch.Tensor:
         hyper_input, hyper_input_normed = residuals

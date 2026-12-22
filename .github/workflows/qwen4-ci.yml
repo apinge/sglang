@@ -22,8 +22,12 @@ on:
         type: boolean
         default: false
       case:
-        description: 'Comma-separated case IDs; empty runs all cases'
+        description: 'Comma-separated case IDs; empty runs default Qwen4 cases'
         type: string
+      include_qwen35_397b:
+        description: 'Include optional Qwen3.5-397B TP8 Base and DFlash cases'
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       harness_sha:
@@ -48,6 +52,9 @@ on:
       case:
         type: string
         default: ''
+      include_qwen35_397b:
+        type: boolean
+        default: false
     secrets:
       # Accepted for compatibility with existing callers; CI does not use it.
       DOCKER_PASSWORD:
@@ -118,6 +125,9 @@ jobs:
         id: sources
         env:
           SELECTED_CASES: ${{ inputs.case }}
+          INCLUDE_QWEN35_397B: ${{ inputs.include_qwen35_397b }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          SAME_REPO_PR: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
           python3 - <<'PY'
           import json
@@ -130,9 +140,20 @@ jobs:
           from qwen4_ci import matrix_cases
 
           selected = {name.strip() for name in os.environ.get("SELECTED_CASES", "").split(",") if name.strip()}
+          raw_labels = os.environ.get("PR_LABELS", "").strip()
+          labels = json.loads(raw_labels) if raw_labels and raw_labels != "null" else []
+          include_397b = os.environ.get("INCLUDE_QWEN35_397B", "").lower() == "true"
+          same_repo_pr = os.environ.get("SAME_REPO_PR", "true").lower() == "true"
           try:
               # Daily-only cases (e.g. R-Fork) run on the schedule or when selected explicitly.
-              cases = matrix_cases(selected, os.environ["GITHUB_EVENT_NAME"])
+              # Qwen3.5-397B cases are optional and opt-in via the `run-qwen3.5-397b-ci` label.
+              cases = matrix_cases(
+                  selected,
+                  os.environ["GITHUB_EVENT_NAME"],
+                  labels,
+                  include_qwen35_397b=include_397b,
+                  same_repo_pr=same_repo_pr,
+              )
           except ValueError as exc:
               raise SystemExit(str(exc))
           revisions = {
@@ -158,7 +179,8 @@ jobs:
       github.event_name != 'pull_request' ||
       (!github.event.pull_request.draft &&
        (github.event.pull_request.head.repo.full_name == github.repository ||
-        contains(github.event.pull_request.labels.*.name, 'run-qwen4-ci')))
+        contains(github.event.pull_request.labels.*.name, 'run-qwen4-ci') ||
+        contains(github.event.pull_request.labels.*.name, 'run-qwen3.5-397b-ci')))
     runs-on: ${{ fromJSON(vars.QWEN4_RUNNER_LABELS || '["self-hosted"]') }}
     timeout-minutes: 60
     strategy:

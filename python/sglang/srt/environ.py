@@ -322,6 +322,9 @@ class Envs:
     # Arbitrary; smaller batches (decode, short prefill) keep the all-reduce.
     # Qwen3.5 uses it only when set (own default 8192).
     SGLANG_QWEN4_SEQ_PARALLEL_MIN_TOKENS = EnvInt(2048)
+    # ROCm: fuse the HC combine with the next HC norm up to 128 rows (else 32), and
+    # let each layer's closing combine also norm the next layer's HC input.
+    SGLANG_QWEN4_FUSE_LAYER_HC_NORM = EnvBool(False)
     # ROCm, sequence-parallel prefill: move each communication to SDMA, overlapped with compute.
     # Needs mori (layers/sdma_mori.py); without it the aiter collectives run, with a warning.
     # RS: the producing projection runs in row chunks, each pushed as it finishes.
@@ -1215,6 +1218,15 @@ class Envs:
     SGLANG_ENABLE_BF16_SPLITK_GEMM = EnvBool(True)
     # Optional installed PyHIP GR read for BF16 Qwen HC mix on gfx942.
     SGLANG_GR_READ_FLYDSL = EnvBool(False)
+    # ROCm three-kernel Triton HC mix (hc=4, lowrank=256) for up to 128 rows.
+    SGLANG_HC_MIX_DECODE = EnvBool(False)
+    SGLANG_HC_MIX_DECODE_MAX_ROWS = EnvInt(128)
+    # One Triton launch for Qwen4's K/V FP4 fake quant instead of ~40 torch ops.
+    SGLANG_KV_FP4_FUSED = EnvBool(False)
+    # gfx942: pick aiter MoE sorting backend by token count (Triton/FlyDSL/opus).
+    SGLANG_AITER_MOE_SORT_DISPATCH_GFX942 = EnvBool(False)
+    # Untuned aiter 2-stage MoE (e.g. bf16): M tile from routed tokens per expert.
+    SGLANG_AITER_MOE_UNTUNED_BLOCK_M = EnvBool(False)
     # Route M<=32 bf16 lm_head GEMMs on gfx942 to the Triton skinny GEMV
     # instead of hipBLASLt.
     SGLANG_ENABLE_ROCM_LM_HEAD_GEMV = EnvBool(True)

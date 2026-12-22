@@ -1,4 +1,4 @@
-# Qwen3.5 & Qwen3.8 PTPC Model Evaluation Guide
+# Qwen3.5, Qwen3.8 & Qwen4 Model Evaluation Guide
 
 ## Target Model
 
@@ -17,7 +17,9 @@ Qwen3.8 + MTP
 
 - [sammysun0711/Qwen3.8-Flash-Next-PTPC-FP8-PLE-BF16](https://huggingface.co/sammysun0711/Qwen3.8-Flash-Next-PTPC-FP8-PLE-BF16)
 
+Qwen4 35B + MTP
 
+- TP1/TP2/TP4: [yinfeliu/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16](https://huggingface.co/yinfeliu/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16)
 
 ## Set Environment
 
@@ -64,15 +66,91 @@ Qwen3.8 + MTP
    rm -rf python/pyproject.toml && mv python/pyproject_other.toml python/pyproject.toml
    SGLANG_BUILD_RUST_EXTS=none pip install -e "python[all_hip]"
   ```
+5. Install ATOM (only for ATOM evaluation):
+
+   Reuse the production environment prepared above. Clone the compatibility branch into a new
+   `/opt/ATOM` directory. If that directory already exists, verify its branch/commit and preserve
+   local changes instead of cloning over it.
+
+   ```bash
+   cd /opt
+   git clone --single-branch --branch compat/qwen38-sglang-production-aiter \
+     https://github.com/apinge/ATOM.git /opt/ATOM
+   ```
+
+   Install only ATOM itself with the same system Python used to launch SGLang:
+
+   ```bash
+   cd /opt/ATOM
+   ATOM_MESH_BUILD=0 python -m pip install --no-deps --no-build-isolation -e .
+   ```
+
+   This uses the existing build tools (`setuptools` with `editable_wheel` support, `wheel`, and
+   `setuptools-scm`; the current environment has versions 81.0.0, 0.47.0, and 10.2.1 respectively).
+   `--no-deps` preserves the production dependencies, and `--no-build-isolation` reuses these
+   build tools. Keep both flags: this ATOM branch declares Transformers 5.16.1, while the tested
+   production environment uses 5.12.1. `ATOM_MESH_BUILD=0` skips the Rust mesh build, which is not
+   needed for this SGLang plugin launch. No venv or rebuild of Torch, SGLang, or AITER is required
+   for this installation; kernels may still JIT-compile on first use.
+
+   Check that the SGLang plugin entry point is installed without loading it:
+
+   ```bash
+   python - <<'PY'
+   from importlib.metadata import entry_points
+
+   plugin = next(p for p in entry_points(group="sglang.srt.plugins") if p.name == "atom_sglang")
+   assert plugin.value == "atom.plugin.sglang.register:register_plugin"
+   print("ATOM plugin:", plugin.value)
+   PY
+   ```
+
+   Before starting any pure SGLang evaluation in this shared environment, apply the three
+   isolation settings in [ATOM Qwen3.8 and Native SGLang](#atom-qwen38-and-native-sglang) below.
+
+
+## ATOM Qwen3.8 and Native SGLang
+
+The final ATOM evaluation uses the
+[apinge/ATOM `compat/qwen38-sglang-production-aiter` branch](https://github.com/apinge/ATOM/tree/compat/qwen38-sglang-production-aiter).
+It shares the existing production SGLang/AITER environment and system Python; no venv is required.
+
+Launch Qwen3.8 + MTP with
+[`evaluation/launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh`](launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh):
+
+```bash
+cd /opt/sglang
+bash evaluation/launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh
+```
+
+This launcher explicitly selects `SGLANG_PLUGINS=atom_sglang` and sets both external model and
+multimodal processor packages to `atom.plugin.sglang.models`.
+
+For **pure SGLang** evaluation, including Qwen3.5 and Qwen3.8, add the following to each native
+launch script **before any Python process starts**, including preflight checks:
+
+```bash
+export SGLANG_PLUGINS=none
+unset SGLANG_EXTERNAL_MODEL_PACKAGE
+unset SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE
+```
+
+In the current SGLang version, an unset or empty `SGLANG_PLUGINS` loads all installed plugins,
+including a globally installed ATOM plugin. Clearing only the two external package variables
+does not prevent ATOM from applying runtime patches. `none` is a non-matching plugin allowlist
+in this environment and prevents that automatic loading. Run the launchers with `bash` rather
+than `source` so their settings stay within their own processes.
 
 
 ## Tokenizer
 
-- Qwen3.5 and Qwen3.8 launch scripts select `--tokenizer-backend fastokens`.
+- Native SGLang Qwen3.5 and Qwen3.8 launch scripts select `--tokenizer-backend fastokens`.
   The HIP dependencies in `python/pyproject_other.toml` install Fastokens 0.3.6.
 - Qwen3.8 base, MTP, and R-Fork CI cases share the TP2/TP4/TP8 launcher.
   The TP1 and long-context launchers also select Fastokens; R-Fork wrappers
   inherit it from the shared launcher.
+- Qwen4 uses the checkpoint's native Hugging Face tokenizer and processor.
+  Keep the model root as the tokenizer path for multimodal requests.
 
 
 
@@ -97,6 +175,12 @@ Target model: [sammysun0711/Qwen3.5-35B-A3B-PTPC-FP8](https://huggingface.co/sam
 At TP2 the launcher overlaps the prefill all-reduces with compute over SDMA through mori (install it as for
 Qwen3.8 below; without mori the all-reduce runs, with a warning; `SGLANG_QWEN4_SP_SDMA_RS=0` turns it off)
 and selects the FlyDSL GDN decode (`--linear-attn-decode-backend aiter`).
+In decode it fuses each layer-boundary all-reduce with the residual add and RMSNorm into one aiter kernel
+(`--enable-aiter-allreduce-fusion --disable-aiter-allreduce-fusion-in-prefill`); prefill keeps the SDMA path.
+Prefills up to 10240 tokens replay a breakable prefill CUDA graph (`--cuda-graph-backend-prefill breakable
+--cuda-graph-max-bs-prefill 10240`). From 3072 tokens the graph runs the SDMA overlap in two row chunks; larger
+prefills run it eagerly (2 chunks, 4 from 16384 tokens). Inside the graph the GDN layers keep the FlyDSL prefill
+front end (conv + split + q/k L2 norm in one kernel) in their eager break.
 
 
 
@@ -188,7 +272,7 @@ reduce-scatter and all-gathers overlapped with compute over SDMA through mori (s
 
 ```bash
 apt-get update && apt-get install -y libibverbs-dev   # build-time only
-pip install "amd_mori @ git+https://github.com/ROCm/mori.git@de97ceacefa96a6ba45b5ed3276abdb4a3bf7fd6"
+pip install "amd_mori @ git+https://github.com/apinge/mori.git@addc8bb63540d669540d66ece35a04578da970a8"
 ```
 
 Without mori the aiter collectives run, with a warning. `SGLANG_QWEN4_SP_SDMA_RS=0`, `SGLANG_QWEN4_SP_SDMA_AG=0` and
@@ -254,6 +338,71 @@ python3 -m sglang.benchmark.serving \
 ```
 
 
+## Qwen4 35B Evaluation
+
+Target model: [yinfeliu/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16](https://huggingface.co/yinfeliu/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16).
+
+Run from `evaluation/`. TP1/TP2/TP4 use the same launcher, model path
+`/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16`, port `7080` and served model name `Qwen4-35B-A3B`.
+The defaults are TP2, EAGLE MTP 3/1/4 and 256K context, with SDMA and KV FP4 round-trip disabled.
+Weights remain PTPC FP8 and the KV cache uses BF16.
+The launcher also enables the MI308X decode kernels `SGLANG_HC_MIX_DECODE`, `SGLANG_KV_FP4_FUSED`,
+`SGLANG_AITER_MOE_SORT_DISPATCH_GFX942`, `SGLANG_AITER_MOE_UNTUNED_BLOCK_M` and `SGLANG_QWEN4_FUSE_LAYER_HC_NORM`;
+set one to `0` to use the previous path.
+Run one configuration at a time; override `MODEL_PATH` or `PORT` as needed.
+Console output is also saved under `evaluation/logs/`, with TP, MTP and a UTC timestamp in the filename.
+Set `LOG_FILE=/path/to/server.log` to choose another log file.
+
+### Launch server
+
+```bash
+# TP1 + MTP
+TP_SIZE=1 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
+
+# TP2 + MTP (default)
+TP_SIZE=2 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
+
+# TP2 target-only
+TP_SIZE=2 MTP=0 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
+
+# TP4 + MTP
+TP_SIZE=4 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
+```
+
+To re-enable KV FP4 round-trip for comparison, append the model-config override:
+
+```bash
+TP_SIZE=2 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh \
+  --json-model-override-args '{"text_config":{"kv_fp4_quant":true}}'
+```
+
+### Run benchmark
+
+Use the same workload for TP1/TP2/TP4: 8,000 input tokens, 500 output tokens,
+128 requests at concurrency 8, with 10 warmup requests.
+
+```bash
+BENCH_MODEL=/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16 \
+BENCH_SERVED_MODEL=Qwen4-35B-A3B BENCH_PORT=7080 \
+INPUT_TOKENS=8000 OUTPUT_TOKENS=500 MAX_CONCURRENCY=8 \
+NUM_PROMPTS=128 WARMUP_REQUESTS=10 DATASET_NAME=random \
+bash run_qwen35_pure_text_bench.sh
+```
+
+### Run GSM8K
+
+Use the shared evaluator for all TP sizes; defaults are 200 questions, 5-shot and temperature 0.
+Use a fresh result directory for each run. If the server's `PORT` is overridden,
+set `BENCH_PORT` to the same value for both benchmark and GSM8K.
+
+```bash
+PYTHONPATH=/opt/sglang/python:/opt/aiter \
+HIP_VISIBLE_DEVICES=4,5 CUDA_VISIBLE_DEVICES=4,5 \
+BENCH_PORT=7080 BENCH_SERVED_MODEL=Qwen4-35B-A3B \
+GSM8K_OUTPUT_DIR="gsm8k-qwen4-$(date -u +%Y%m%dT%H%M%SZ)" \
+bash run_gsm8k.sh
+```
+
 <details>
 <summary>Qwen 3.5 & Qwen 3.8 CI Overview</summary>
 ### PR test:
@@ -265,7 +414,7 @@ python3 -m sglang.benchmark.serving \
 - Each new CI run resolves AITER `qwen38-flash-next-dev` and pyhip `dev` to their latest commits. Cases and GPU-only retries use the same resolved SHAs, recorded in `build.json`. Manual and reusable workflows accept `aiter_ref` and `pyhip_ref` overrides; companion-repository callers default to their PR or workflow commit.
 - Each GPU case job has a 60-minute timeout, including the image build. Cancellation stops its container, and the container also exits after 60 minutes from creation so its server workers cannot keep holding GPUs if the runner disconnects. Timed-out cases fail the final CI gate.
 - The final **Qwen4 CI** job calls `python3 scripts/ci/qwen4_ci.py summarize` to publish one combined table and the number of passing cases (for example, **7/7**).
-- The default case order is Qwen3.8 Flash TP2 base, Qwen3.8 Flash TP2 MTP, Qwen3.8 Flash TP2 R-Fork, Qwen3.5 35B TP2 base, Qwen3.5 35B TP1 DFlash, Qwen3.5 397B TP8 base, then Qwen3.5 397B TP8 DFlash. Local runs and the Actions matrix use this order. PR runs skip `Qwen3.8-Flash-TP2-RFork`; it runs in the daily schedule, or when selected with the `case` input. Direct local runs can evaluate multiple cases in one container and share its normal kernel cache:
+- The default case order is Qwen3.8 Flash TP2 base, Qwen3.8 Flash TP2 MTP, Qwen3.8 Flash TP2 R-Fork, Qwen3.5 35B TP2 base, Qwen3.5 35B TP2 C1, Qwen3.5 35B TP1 DFlash, Qwen3.5 397B TP8 base, then Qwen3.5 397B TP8 DFlash. Local runs and the Actions matrix use this order. PR runs skip `Qwen3.8-Flash-TP2-RFork`; it runs in the daily schedule, or when selected with the `case` input. Direct local runs can evaluate multiple cases in one container and share its normal kernel cache:
 
 ```bash
 python3 scripts/ci/qwen4_ci.py --models-root /raid/models \
@@ -277,8 +426,8 @@ same server. The R-Fork case checks startup, transferred weights, and GSM8K inst
 Use it without `--accuracy-only` or `--smoke` for the full workload.
 Performance uses 10 warmup requests. `Qwen3.5-35B-TP2-Base` runs
 `run_qwen35_pure_text_bench.sh` with 256 random requests at concurrency 8.
-Other serving cases use 128 random requests at concurrency 1.
-Qwen3.5 uses 8,000 input / 500 output tokens, and Qwen3.8 uses 12,000 / 350.
+Other serving cases, including `Qwen3.5-35B-TP2-C1` (the TP2 base server at concurrency 1), use 128 random requests at concurrency 1.
+Qwen3.5 uses 8,000 input / 500 output tokens (`Qwen3.5-35B-TP2-C1` uses 5,000 / 500), and Qwen3.8 uses 12,000 / 350.
 Accuracy scores 200 examples and enforces the recorded gate.
 `Qwen3.5-35B-TP2-Base` also fails when its server log does not show the FlyDSL GDN decode or, after the full
 performance phase, the SDMA all-reduce overlap, so a missing mori cannot pass silently.
@@ -339,6 +488,7 @@ Default runs evaluate all cases with 128 fixed-length performance requests and 2
 | Qwen3.8-Flash-TP2-MTP   | 98.5%     | 192                   |
 | Qwen3.8-Flash-TP2-RFork | 98.0%     | 191                   |
 | Qwen3.5-35B-TP2-Base    | 97.0%     | 189                   |
+| Qwen3.5-35B-TP2-C1      | 97.0%     | 189                   |
 | Qwen3.5-35B-TP1-DFlash  | 97.0%     | 189                   |
 | Qwen3.5-397B-TP8-Base   | 99.0%     | 193                   |
 | Qwen3.5-397B-TP8-DFlash | 98.5%     | 192                   |

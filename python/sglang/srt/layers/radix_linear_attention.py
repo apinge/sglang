@@ -93,7 +93,9 @@ class RadixLinearAttention(nn.Module):
                 dtype=mixed_qkv.dtype,
                 device=mixed_qkv.device,
             )
-            if is_in_breakable_cuda_graph():
+            if is_in_breakable_cuda_graph() and _is_flydsl_front_payload(mixed_qkv):
+                bcg_gdn_front_with_output(*mixed_qkv, output, self.layer_id)
+            elif is_in_breakable_cuda_graph():
                 bcg_unified_linear_attention_with_output(
                     mixed_qkv,
                     a,
@@ -175,7 +177,11 @@ def _linear_attention_with_output_impl(
         ret = get_attn_backend().forward(
             layer=attention_layer,
             forward_batch=forward_batch,
-            mixed_qkv=mixed_qkv[:real_num_tokens],
+            mixed_qkv=(
+                type(mixed_qkv)(*(t[:real_num_tokens] for t in mixed_qkv))
+                if _is_flydsl_front_payload(mixed_qkv)
+                else mixed_qkv[:real_num_tokens]
+            ),
             a=a.narrow(0 if a.ndim == 2 else 1, 0, real_num_tokens),
             b=b.narrow(0 if b.ndim == 2 else 1, 0, real_num_tokens),
             linear_attn_output=logical_output,
@@ -247,3 +253,56 @@ def _linear_attention_capture_stub(
 bcg_unified_linear_attention_with_output = eager_on_graph(
     True, capture_stub=_linear_attention_capture_stub
 )(unified_linear_attention_with_output)
+
+
+def _is_flydsl_front_payload(mixed_qkv) -> bool:
+    from sglang.srt.layers.attention.linear.gdn_backend import GDNFlyDSLPrefillInput
+
+    return isinstance(mixed_qkv, GDNFlyDSLPrefillInput)
+
+
+def _gdn_front_with_output_impl(
+    qkvz: torch.Tensor, ba: torch.Tensor, output: torch.Tensor, layer_id: int
+) -> None:
+    """FlyDSL GDN prefill front end inside a breakable-graph break. The model gated it
+    on the static layer contract; the live batch may still need the split + conv path."""
+    from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
+        fused_qkvzba_split_reshape_cat_contiguous,
+    )
+    from sglang.srt.layers.attention.linear.gdn_backend import GDNFlyDSLPrefillInput
+
+    context = get_tc_piecewise_forward_context()
+    layer = context.attention_layers[layer_id]
+    backend = get_attn_backend()
+    gdn = getattr(backend, "linear_attn_backend", backend)
+    if gdn.supports_flydsl_prefill_front(layer, context.forward_batch):
+        # The front end reads a / b from ba itself.
+        mixed_qkv, a, b = GDNFlyDSLPrefillInput(qkvz, ba), ba, ba
+    else:
+        mixed_qkv, _, b, a = fused_qkvzba_split_reshape_cat_contiguous(
+            qkvz,
+            ba,
+            layer.num_k_heads,
+            layer.num_v_heads,
+            layer.head_k_dim,
+            layer.head_v_dim,
+        )
+    _linear_attention_with_output_impl(
+        mixed_qkv=mixed_qkv,
+        a=a,
+        b=b,
+        output=output,
+        attention_layer=layer,
+        forward_batch=context.forward_batch,
+    )
+
+
+def _gdn_front_capture_stub(
+    qkvz: torch.Tensor, ba: torch.Tensor, output: torch.Tensor, layer_id: int
+) -> None:
+    output.zero_()
+
+
+bcg_gdn_front_with_output = eager_on_graph(
+    True, capture_stub=_gdn_front_capture_stub
+)(_gdn_front_with_output_impl)

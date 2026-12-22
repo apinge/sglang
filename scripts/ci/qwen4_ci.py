@@ -20,7 +20,7 @@ from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[2]
 EVALUATION = ROOT / "evaluation"
-CLIENT_SHA = "fc6ddbbf7aac80167ea04cc00bf200af8adf2b85"
+CLIENT_SHA = "e41e8cf0a07b9e2759806ce9f6a060ef50abe656"
 PRESSURE_BENCHMARK = "benchmark_example-20261013-363695ea/concurrency"
 GSM8K_MAX_RELATIVE_DROP = 0.03
 # R-Fork transfer groups listen on the seed; keep them outside the default
@@ -34,6 +34,22 @@ DATASETS = {
 # Case, model, TP, mode, launch script, 200-example GSM8K reference.
 # "rfork" runs a seed and an R-Fork instance in the same container: 2 x TP GPUs.
 CASES = [
+    (
+        "Qwen4-35B-TP2-Base",
+        "Qwen4-35B-A3B-PTPC-FP8-PLE-BF16",
+        2,
+        "base",
+        "launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh",
+        0.970,
+    ),
+    (
+        "Qwen4-35B-TP2-MTP",
+        "Qwen4-35B-A3B-PTPC-FP8-PLE-BF16",
+        2,
+        "mtp",
+        "launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh",
+        0.970,
+    ),
     (
         "Qwen3.8-Flash-TP2-Base",
         "Qwen3.8-Flash-Next-PTPC-FP8-PLE-BF16",
@@ -60,6 +76,14 @@ CASES = [
     ),
     (
         "Qwen3.5-35B-TP2-Base",
+        "Qwen3.5-35B-A3B-PTPC-FP8",
+        2,
+        "base",
+        "launch_qwen3.5-35B-fp8_tp2_disable_prefix_cache.sh",
+        0.970,
+    ),
+    (
+        "Qwen3.5-35B-TP2-C1",
         "Qwen3.5-35B-A3B-PTPC-FP8",
         2,
         "base",
@@ -96,11 +120,26 @@ CASES = [
 # Off the daily schedule, CI runs these only when selected explicitly: they take
 # four GPUs and check startup paths rather than serving accuracy or speed.
 DAILY_ONLY_CASES = {"Qwen3.8-Flash-TP2-RFork"}
+# Optional 8-GPU Qwen3.5-397B cases: excluded from the default run-qwen4-ci
+# test set; enabled via the `run-qwen3.5-397b-ci` label (or daily schedule /
+# explicit `case` / `include_qwen35_397b`).
+QWEN35_397B_LABEL = "run-qwen3.5-397b-ci"
+QWEN35_397B_CASES = {
+    "Qwen3.5-397B-TP8-Base",
+    "Qwen3.5-397B-TP8-DFlash",
+}
 # R-Fork validates startup and transferred weights; serving cases also test images.
 MULTIMODAL_CASES = {case[0] for case in CASES if case[3] != "rfork"}
 
 
-def matrix_cases(selected, event_name):
+def matrix_cases(
+    selected,
+    event_name,
+    labels=(),
+    *,
+    include_qwen35_397b=False,
+    same_repo_pr=True,
+):
     """Case IDs for the Actions matrix, in CASES order."""
     ids = [case[0] for case in CASES]
     unknown = selected - set(ids)
@@ -108,9 +147,25 @@ def matrix_cases(selected, event_name):
         raise ValueError(f"Unknown cases: {', '.join(sorted(unknown))}")
     if selected:
         return [name for name in ids if name in selected]
-    return [
-        name for name in ids if event_name == "schedule" or name not in DAILY_ONLY_CASES
-    ]
+    if event_name == "schedule":
+        return list(ids)
+
+    label_set = set(labels)
+    run_397b = include_qwen35_397b or (QWEN35_397B_LABEL in label_set)
+    # A fork PR carrying only `run-qwen3.5-397b-ci` (without `run-qwen4-ci`)
+    # runs just the optional 397B cases rather than pulling in the whole suite.
+    if (
+        event_name == "pull_request"
+        and not same_repo_pr
+        and run_397b
+        and "run-qwen4-ci" not in label_set
+    ):
+        return [name for name in ids if name in QWEN35_397B_CASES]
+
+    excluded = set(DAILY_ONLY_CASES)
+    if not run_397b:
+        excluded |= QWEN35_397B_CASES
+    return [name for name in ids if name not in excluded]
 
 
 def write_json(path, value):
@@ -196,6 +251,8 @@ def http_json(url):
 
 
 def wait_ready(server, url, case, model_path, served_name, timeout):
+    # Qwen3.8 and Qwen4 launch scripts run with radix cache enabled (#120), as do DFlash cases.
+    radix_enabled = case[3] == "dflash" or case[0].startswith(("Qwen3.8-", "Qwen4-"))
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if server.poll() is not None:
@@ -217,7 +274,7 @@ def wait_ready(server, url, case, model_path, served_name, timeout):
             != {"base": None, "dflash": "DFLASH", "mtp": "EAGLE", "rfork": None}[
                 case[3]
             ]
-            or bool(args.get("disable_radix_cache")) != (case[3] != "dflash")
+            or bool(args.get("disable_radix_cache")) != (not radix_enabled)
             or args.get("mm_feature_transport") != "cuda_ipc"
         ):
             raise ValueError(
@@ -743,12 +800,12 @@ def run_case(case, args, directory, row):
             args.server_timeout,
         )
         write_json(directory / "server-info.json", info)
-        q38 = model.startswith("Qwen3.8")
-        output_tokens = 350 if q38 else 500
+        uses_q38_bench = model.startswith(("Qwen3.8", "Qwen4-"))
+        output_tokens = 350 if uses_q38_bench else 500
         env = client_environment(args, model_path, served_name, args.port, directory)
         if pressure:
             concurrents = [1] if args.smoke else [1, 2, 4, 8, 12, 16, 32]
-            dataset = f"tk_in:{12000 if q38 else 8000},tk_out:{output_tokens}"
+            dataset = f"tk_in:{12000 if uses_q38_bench else 8000},tk_out:{output_tokens}"
             dataset += ",conc:" + "-".join(map(str, concurrents))
             if args.smoke:
                 dataset += ",prm:2"
@@ -779,7 +836,7 @@ def run_case(case, args, directory, row):
                 phases.append(
                     (
                         "performance",
-                        f"run_qwen{'38' if q38 else '35'}_pure_text_bench.sh",
+                        f"run_qwen{'38' if uses_q38_bench else '35'}_pure_text_bench.sh",
                         3600,
                     )
                 )
@@ -796,6 +853,8 @@ def run_case(case, args, directory, row):
                 and not args.smoke
             ):
                 phase_env = dict(env, MAX_CONCURRENCY="8", NUM_PROMPTS="256")
+            elif phase == "performance" and name == "Qwen3.5-35B-TP2-C1":
+                phase_env = dict(env, INPUT_TOKENS="5000")
             try:
                 run_phase(script, directory, phase_env, server, timeout)
                 if phase == "accuracy":
@@ -1025,7 +1084,8 @@ def summarize_ci():
     ]
     if os.environ["CASES_RESULT"] == "skipped":
         errors.append(
-            "Qwen4 GPU cases did not run. Fork PRs require the run-qwen4-ci label."
+            "Qwen4 GPU cases did not run. Fork PRs require the run-qwen4-ci "
+            "(or run-qwen3.5-397b-ci) label."
         )
     output = root.parent / "qwen4-summary"
     output.mkdir(exist_ok=True)

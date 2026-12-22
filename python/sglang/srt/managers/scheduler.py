@@ -677,6 +677,7 @@ class Scheduler(
         # Init prefill kv split size when deterministic inference is enabled with various attention backends
         self.init_deterministic_inference_config()
         self.init_dsa_kpool_truncation_align()
+        self.init_qsa_truncation_align()
 
         self.init_weight_updater()
 
@@ -1714,6 +1715,19 @@ class Scheduler(
             self.truncation_align_size = math.lcm(
                 self.truncation_align_size, dsa_index_kpool
             )
+
+    def init_qsa_truncation_align(self):
+        """Continued QSA prefills must start at compressed index boundaries."""
+        from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
+
+        profile = parse_qsa_profile(self.model_config.hf_config)
+        if profile is None:
+            return
+        self.truncation_align_size = (
+            profile.compress_ratio
+            if self.truncation_align_size is None
+            else math.lcm(self.truncation_align_size, profile.compress_ratio)
+        )
 
     def init_request_dispatcher(self):
         self._request_dispatcher = TypeBasedDispatcher(

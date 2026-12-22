@@ -792,6 +792,30 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(adder.can_run_list, [])
         req.set_extend_range.assert_not_called()
 
+    def test_ignore_eos_chunk_cut_lands_on_truncation_align(self):
+        self.mock_tree_cache.disable = True
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_token_allocator.available_size.return_value = 4096
+        for align, expected_end in ((None, 101), (4, 100)):
+            with self.subTest(align=align):
+                adder = self.create_adder(
+                    self.create_running_batch(), rem_chunk_tokens=101
+                )
+                req = self.create_mock_req(f"cut-{align}", priority=0, max_new_tokens=8)
+                req.sampling_params.ignore_eos = True
+                req.origin_input_ids = list(range(512))
+                req.full_untruncated_fill_ids = list(range(512))
+                req.set_extend_range = MagicMock(
+                    side_effect=lambda start, end: setattr(
+                        req, "extend_range", Range(start, end)
+                    )
+                )
+                adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=align
+                )
+                self.assertIs(adder.new_chunked_req, req)
+                self.assertEqual(req.extend_range.end, expected_end)
+
     def create_sharded_adder(
         self,
         *,
