@@ -186,6 +186,8 @@ def clean_environment(**extra):
         "LD_LIBRARY_PATH",
         "ROCM_PATH",
         "HIP_PATH",
+        "NATIVE_AITER_ROOT",
+        "NATIVE_AITER_JIT_DIR",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
     )

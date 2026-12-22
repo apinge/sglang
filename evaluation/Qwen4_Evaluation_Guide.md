@@ -23,59 +23,122 @@ Qwen4 35B + MTP
 
 ## Set Environment
 
+Native SGLang and ATOM-SGLang share the same ROCm Python environment but select
+different aiter source trees. The current shared-stack validation uses Python 3.10,
+ROCm/HIP 7.14, ROCm Torch 2.12, Triton 3.8, and FlyDSL 0.5.5. Keep the existing
+Torch/HIP/Triton builds when changing aiter or PyHIP.
+
+The following revisions record the Qwen3.8/gfx942 compatibility work; they are
+reproducible validation snapshots, not a claim that the development branches or
+installation manifests already contain every fix:
+
+| Component | Source checkout | Validation revision |
+| --- | --- | --- |
+| Native aiter | `/opt/aiter`, `apinge/aiter` | `f1b5d383ff8b74620a6fc56a59b8775bd8fcbb84` ([PR #21](https://github.com/apinge/aiter/pull/21)) |
+| ATOM's newer aiter | `/opt/aiter_main`, `apinge/aiter:qwen_atom_sglang_1216` | `12eb26c682ee8a2df4199550294775083e9abac4` |
+| PyHIP | `/opt/pyhip`, based on `tingqli/pyhip:dev` | `a14f7962d810f915832c1c0e429b7f8f2bd41b95` in `apinge/pyhip` ([PR #71](https://github.com/tingqli/pyhip/pull/71)) |
+| ATOM | `/opt/ATOM`, `apinge/ATOM:compat/qwen38-sglang-production-aiter` | `5aee8b1911e77c5f9697a72bbb4a81661e44baac` |
+
+The aiter revision includes the FlyDSL API and MoE broadcast-view fixes. The PyHIP
+revision includes the GR read `aux` API fix. Import success or a short request
+alone does not cover long-prefill kernels; keep the per-model accuracy and
+performance checks below as separate validation.
+
+For an already prepared environment, skip reinstallation and use the launchers
+in the next section. The clone commands below are for **new directories only**;
+preserve existing checkouts, local commits, and caches. They assume the ROCm image
+already supplies the build tools and serving dependencies. `--no-deps` preserves
+that environment; it does not install missing dependencies for a bare Python setup.
+
 1. Docker image:
-  ```bash
+   ```text
    rocm/ali-private:ubuntu22.04_rocm7.14.0_cp310_torch2.12.0_sglang_d0a5b96_aiter_b7aed05_20261020
-  ```
-2. Install aiter:
-  ```bash
+   ```
+2. Install the native aiter snapshot:
+   ```bash
    cd /opt
-   pip uninstall -y amd-aiter
-   rm -rf /opt/aiter ~/.aiter
-   git clone https://github.com/apinge/aiter.git -b qwen38-flash-next-dev
-   cd aiter
-   # git checkout <target_commit>
-   git submodule sync && git submodule update --init --recursive
-   pip install -e .
-  ```
-3. Setup pyhip
-  ```bash
+   git clone https://github.com/apinge/aiter.git -b qwen38-flash-next-dev /opt/aiter
+   cd /opt/aiter
+   git fetch origin f1b5d383ff8b74620a6fc56a59b8775bd8fcbb84
+   git checkout --detach f1b5d383ff8b74620a6fc56a59b8775bd8fcbb84
+   git submodule sync --recursive
+   git submodule update --init --recursive
+   python -m pip install --no-deps flydsl==0.5.5
+   AITER_USE_SYSTEM_TRITON=1 PREBUILD_KERNELS=0 \
+     python -m pip install --no-deps --no-build-isolation -e .
+   ```
+   Keep `AITER_USE_SYSTEM_TRITON=1`: aiter's install hook can otherwise replace
+   Triton. Its editable-install hook can also install its pinned FlyDSL even when
+   pip receives `--no-deps`, so check out the compatible source before installing.
+   Do not upgrade Python merely to match a newer Triton installation script;
+   the shared stack above was run with the existing Python 3.10/Triton 3.8 build.
+
+3. Install the PyHIP snapshot containing the GR read fix:
+   ```bash
     cd /opt
-    pip uninstall -y pyhip
-    rm -rf pyhip
-    git clone https://github.com/tingqli/pyhip.git -b dev
-    cd pyhip
-    pip install -e .
+    git clone https://github.com/apinge/pyhip.git /opt/pyhip
+    cd /opt/pyhip
+    git fetch origin a14f7962d810f915832c1c0e429b7f8f2bd41b95
+    git checkout --detach a14f7962d810f915832c1c0e429b7f8f2bd41b95
+    python -m pip install --no-deps --no-build-isolation -e .
     cd ..
-  ```
+   ```
+   The formal ROCm dependency pins are in `python/pyproject_other.toml`. Update
+   its PyHIP references after the fix is merged upstream, using the actual merged
+   revision. Until then, use an explicit compatible checkout for this shared-stack
+   evaluation; do not let a broad dependency reinstall replace it with an older pin.
+
 4. Install sglang:
-  ```bash
+   ```bash
    cd /opt
-   pip uninstall -y sglang sglang-kernel
-   rm -rf /opt/sglang
    git clone https://github.com/apinge/sglang.git -b qwen4_v0.5.21
    cd sglang
-   # git checkout <target_commit>
-   # Compile sgl-kernel
-   pip install --upgrade pip
+   # Check out the candidate revision being evaluated, including the native launcher helper.
+   # git checkout <evaluation_commit>
+   # Build sgl-kernel only when the prepared installation needs rebuilding.
    cd python/sglang/kernels/aot
+   cp pyproject_rocm.toml pyproject.toml
    python setup_rocm.py install
 
-   # Install sglang python package
+   # Register SGLang over the already prepared runtime dependencies.
    cd ../../../..
-   rm -rf python/pyproject.toml && mv python/pyproject_other.toml python/pyproject.toml
-   SGLANG_BUILD_RUST_EXTS=none pip install -e "python[all_hip]"
-  ```
+   cp python/pyproject_other.toml python/pyproject.toml
+   SGLANG_BUILD_RUST_EXTS=none \
+     python -m pip install --no-deps --no-build-isolation -e python
+   ```
+   These copies intentionally modify the active `pyproject.toml` files locally.
+   Permanent ROCm dependency changes belong in `python/pyproject_other.toml` or
+   `python/sglang/kernels/aot/pyproject_rocm.toml`; do not commit the copied variants
+   over the repository's default manifests. After source pins are aligned, a fresh
+   dependency bootstrap can use the HIP extras with constraints for the selected
+   ROCm stack. The commands above reuse dependencies already present in the image.
+
 5. Install ATOM (only for ATOM evaluation):
 
-   Reuse the production environment prepared above. Clone the compatibility branch into a new
-   `/opt/ATOM` directory. If that directory already exists, verify its branch/commit and preserve
-   local changes instead of cloning over it.
+   Reuse the same system Python and prepare the newer aiter source in a separate
+   directory. Do not replace the native `/opt/aiter` editable installation:
+
+   ```bash
+   cd /opt
+   git clone --branch qwen_atom_sglang_1216 https://github.com/apinge/aiter.git /opt/aiter_main
+   cd /opt/aiter_main
+   git checkout --detach 12eb26c682ee8a2df4199550294775083e9abac4
+   git submodule sync --recursive
+   git submodule update --init --recursive
+   ```
+
+   The ATOM launcher selects this source tree through environment variables;
+   a second `pip install -e` of aiter is not needed. Keep both source trees and
+   their native JIT directories separate. If a checkout already exists, verify
+   its revision and preserve local changes instead of rerunning the clone block.
+
+   Clone ATOM's compatibility branch into a new `/opt/ATOM` directory:
 
    ```bash
    cd /opt
    git clone --single-branch --branch compat/qwen38-sglang-production-aiter \
      https://github.com/apinge/ATOM.git /opt/ATOM
+   git -C /opt/ATOM checkout --detach 5aee8b1911e77c5f9697a72bbb4a81661e44baac
    ```
 
    Install only ATOM itself with the same system Python used to launch SGLang:
@@ -105,15 +168,26 @@ Qwen4 35B + MTP
    PY
    ```
 
-   Before starting any pure SGLang evaluation in this shared environment, apply the three
-   isolation settings in [ATOM Qwen3.8 and Native SGLang](#atom-qwen38-and-native-sglang) below.
+   The native launchers already apply plugin isolation and select their own aiter
+   checkout. See [ATOM Qwen3.8 and Native SGLang](#atom-qwen38-and-native-sglang)
+   before adding a new launcher or selecting a different source location.
 
 
 ## ATOM Qwen3.8 and Native SGLang
 
-The final ATOM evaluation uses the
+The ATOM evaluation uses the
 [apinge/ATOM `compat/qwen38-sglang-production-aiter` branch](https://github.com/apinge/ATOM/tree/compat/qwen38-sglang-production-aiter).
-It shares the existing production SGLang/AITER environment and system Python; no venv is required.
+It shares the production Python/Torch/HIP/Triton/FlyDSL environment while selecting
+the newer `/opt/aiter_main` source. No venv is required for this source-tree switch.
+
+| Launch mode | aiter Python/META source | Native JIT directory |
+| --- | --- | --- |
+| Native SGLang | `/opt/aiter` | `/opt/aiter/aiter/jit` by default |
+| ATOM-SGLang | `/opt/aiter_main` | a dedicated `aiter-jit` directory under the launcher's `STACK_CACHE` |
+
+The ATOM process uses one aiter for both SGLang's common components and the ATOM
+model backend. These settings do not load two aiter versions inside one worker,
+and they do not switch the installed FlyDSL or Triton package.
 
 Launch Qwen3.8 + MTP with
 [`evaluation/launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh`](launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh):
@@ -124,22 +198,63 @@ bash evaluation/launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh
 ```
 
 This launcher explicitly selects `SGLANG_PLUGINS=atom_sglang` and sets both external model and
-multimodal processor packages to `atom.plugin.sglang.models`.
+multimodal processor packages to `atom.plugin.sglang.models`. It places `/opt/aiter_main`
+first on `PYTHONPATH`, sets `AITER_META_DIR` to that root and `CK_DIR` to its
+`3rdparty/composable_kernel` submodule, isolates its compiler caches, and
+checks Python 3.10, FlyDSL 0.5.5 and the selected aiter source before launching.
+`AITER_JIT_DIR` is an output/load directory; it may live outside the source tree.
 
-For **pure SGLang** evaluation, including Qwen3.5 and Qwen3.8, add the following to each native
-launch script **before any Python process starts**, including preflight checks:
+Defaults are GPUs 6,7, port 7080, TP2/EP1, context length 16384, and Qwen3 reasoning
+parsing. `ATOM_VISIBLE_DEVICES`, `PORT`, `MODEL_PATH`, `ATOM_CACHE_ROOT` and
+`ATOM_LOG_FILE` provide explicit overrides. Choose a different port when comparing
+two servers, and pass the same port to the clients, for example:
+
+```bash
+cd /opt/sglang
+PORT=9080 ATOM_VISIBLE_DEVICES=6,7 \
+  bash evaluation/launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh
+# In another shell, after the server is ready:
+cd /opt/sglang/evaluation
+BENCH_PORT=9080 bash run_qwen38_pure_text_bench.sh
+```
+
+All direct **native SGLang** launchers in `evaluation/` already disable the ATOM
+plugin and source [`setup_native_aiter.sh`](setup_native_aiter.sh) before Python
+preflight checks. For a new native launcher in this directory, use:
 
 ```bash
 export SGLANG_PLUGINS=none
 unset SGLANG_EXTERNAL_MODEL_PACKAGE
 unset SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE
+source "$(dirname -- "${BASH_SOURCE[0]}")/setup_native_aiter.sh" "${SERVER_PYTHON:-python3}"
 ```
+
+The helper defaults to `/opt/aiter`, sets `PYTHONPATH`, `AITER_META_DIR`,
+`AITER_JIT_DIR` and `CK_DIR` together, and clears inherited HipKittens/Opus source
+overrides. `NATIVE_AITER_ROOT` and `NATIVE_AITER_JIT_DIR` select another native
+checkout or JIT directory. The root must be a complete source checkout with
+`aiter/__init__.py` and `csrc/`.
+
+The helper prints the resolved aiter path without importing it or initializing the
+GPU. If another checkout in the current directory wins Python's import resolution,
+it stops instead of mixing that Python code with native META/JIT resources. Run
+from `/opt/sglang` or `evaluation/`, not from `/opt/aiter_main`.
 
 In the current SGLang version, an unset or empty `SGLANG_PLUGINS` loads all installed plugins,
 including a globally installed ATOM plugin. Clearing only the two external package variables
 does not prevent ATOM from applying runtime patches. `none` is a non-matching plugin allowlist
 in this environment and prevents that automatic loading. Run the launchers with `bash` rather
 than `source` so their settings stay within their own processes.
+
+R-Fork inherits the native selection through its base launcher. Its cross-container
+wrapper forwards the same native paths; `NATIVE_AITER_ROOT` there refers to the
+checkout **inside the new container**. The CI image selects `/ci/aiter` explicitly,
+and the CI driver preserves these two native-stack overrides when cleaning the
+server environment. Benchmark, profile and HTTP evaluation clients do not choose
+the running server's aiter version.
+
+The two local `launch_qwen38_flash_next_fp8_mi308x_customer_tp2*.sh` profiles are
+not tracked in this branch; they are not prerequisites for the guide's commands.
 
 
 ## Tokenizer
@@ -156,6 +271,7 @@ than `source` so their settings stay within their own processes.
 
 ## Qwen3.5 Target Only Evaluation
 
+Commands below beginning with `./` assume `cd /opt/sglang/evaluation`.
 
 
 ### Launch server
@@ -346,9 +462,10 @@ Run from `evaluation/`. TP1/TP2/TP4 use the same launcher, model path
 `/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16`, port `7080` and served model name `Qwen4-35B-A3B`.
 The defaults are TP2, EAGLE MTP 3/1/4 and 256K context, with SDMA and KV FP4 round-trip disabled.
 Weights remain PTPC FP8 and the KV cache uses BF16.
-The launcher also enables the MI308X decode kernels `SGLANG_HC_MIX_DECODE`, `SGLANG_KV_FP4_FUSED`,
-`SGLANG_AITER_MOE_SORT_DISPATCH_GFX942`, `SGLANG_AITER_MOE_UNTUNED_BLOCK_M` and `SGLANG_QWEN4_FUSE_LAYER_HC_NORM`;
-set one to `0` to use the previous path.
+The launcher enables `SGLANG_HC_MIX_DECODE`, `SGLANG_KV_FP4_FUSED` and
+`SGLANG_QWEN4_FUSE_LAYER_HC_NORM` by default; set one to `0` to use the previous path.
+`SGLANG_AITER_MOE_SORT_DISPATCH_GFX942` and `SGLANG_AITER_MOE_UNTUNED_BLOCK_M`
+default to `0`, preserving aiter's existing sorting and tile selection.
 Run one configuration at a time; override `MODEL_PATH` or `PORT` as needed.
 Console output is also saved under `evaluation/logs/`, with TP, MTP and a UTC timestamp in the filename.
 Set `LOG_FILE=/path/to/server.log` to choose another log file.
@@ -404,17 +521,20 @@ bash run_gsm8k.sh
 ```
 
 <details>
-<summary>Qwen 3.5 & Qwen 3.8 CI Overview</summary>
+<summary>Qwen3.5, Qwen3.8 & Qwen4 CI Overview</summary>
+
 ### PR test:
+- These GPU CI cases evaluate native SGLang only. The optional ATOM-SGLang setup above is for manual evaluation; it adds no ATOM installation step, case or matrix entry to this CI flow.
 - CI runs each selected case in its own GitHub Actions matrix job using `evaluation/Dockerfile.ci` and the existing launch, benchmark, `run_gsm8k.sh`, and `run_multimodal_test.sh` scripts.
 - The default image is `rocm/ali-private:ubuntu22.04_rocm7.14.0_cp310_torch2.12.0_sglang_4d63dea_aiter_514c166_20261105_v2`. All Qwen3.5/Qwen3.8 launchers select `--mm-feature-transport cuda_ipc`. CI enables rocJPEG and supplies the ROCm libva driver settings.
 - Non-draft fork PRs require the `run-qwen4-ci` label to run GPU cases. Adding the label triggers a new run through the `labeled` event.
 - Case jobs run serially on the shared host, each with its own image container, console logs, and result artifact. Docker builds reuse cached layers.
 - CI skips Docker registry login and requires the configured base image (`QWEN4_BASE_IMAGE`, or the workflow default) in each GPU runner's Docker image store. A missing image fails the case before the build. The default Docker builder uses the cached image with `--pull=false`, and case containers use `--pull=never`.
 - Each new CI run resolves AITER `qwen38-flash-next-dev` and pyhip `dev` to their latest commits. Cases and GPU-only retries use the same resolved SHAs, recorded in `build.json`. Manual and reusable workflows accept `aiter_ref` and `pyhip_ref` overrides; companion-repository callers default to their PR or workflow commit.
+- CI installs the selected aiter at `/ci/aiter` and exports `NATIVE_AITER_ROOT=/ci/aiter`; the driver preserves it for native launchers. For cross-repository fixes not yet merged into their default development branches, select compatible companion refs explicitly instead of assuming that resolving the default branches includes them. The shared-stack snapshot above does not alter CI's default refs or the formal Python dependency pins.
 - Each GPU case job has a 60-minute timeout, including the image build. Cancellation stops its container, and the container also exits after 60 minutes from creation so its server workers cannot keep holding GPUs if the runner disconnects. Timed-out cases fail the final CI gate.
-- The final **Qwen4 CI** job calls `python3 scripts/ci/qwen4_ci.py summarize` to publish one combined table and the number of passing cases (for example, **7/7**).
-- The default case order is Qwen3.8 Flash TP2 base, Qwen3.8 Flash TP2 MTP, Qwen3.8 Flash TP2 R-Fork, Qwen3.5 35B TP2 base, Qwen3.5 35B TP2 C1, Qwen3.5 35B TP1 DFlash, Qwen3.5 397B TP8 base, then Qwen3.5 397B TP8 DFlash. Local runs and the Actions matrix use this order. PR runs skip `Qwen3.8-Flash-TP2-RFork`; it runs in the daily schedule, or when selected with the `case` input. Direct local runs can evaluate multiple cases in one container and share its normal kernel cache:
+- The final **Qwen4 CI** job calls `python3 scripts/ci/qwen4_ci.py summarize` to publish one combined table and the number of passing cases (for example, **9/9** for the default PR matrix).
+- The default case order is Qwen4 35B TP2 base/MTP, Qwen3.8 Flash TP2 base/MTP/R-Fork, Qwen3.5 35B TP2 base, Qwen3.5 35B TP2 C1, Qwen3.5 35B TP1 DFlash, Qwen3.5 397B TP8 base, then Qwen3.5 397B TP8 DFlash. Local runs and the Actions matrix use this order. PR runs skip `Qwen3.8-Flash-TP2-RFork`; it runs in the daily schedule, or when selected with the `case` input. Direct local runs can evaluate multiple cases in one container and share its normal kernel cache:
 
 ```bash
 python3 scripts/ci/qwen4_ci.py --models-root /raid/models \
@@ -427,7 +547,7 @@ Use it without `--accuracy-only` or `--smoke` for the full workload.
 Performance uses 10 warmup requests. `Qwen3.5-35B-TP2-Base` runs
 `run_qwen35_pure_text_bench.sh` with 256 random requests at concurrency 8.
 Other serving cases, including `Qwen3.5-35B-TP2-C1` (the TP2 base server at concurrency 1), use 128 random requests at concurrency 1.
-Qwen3.5 uses 8,000 input / 500 output tokens (`Qwen3.5-35B-TP2-C1` uses 5,000 / 500), and Qwen3.8 uses 12,000 / 350.
+Qwen3.5 and Qwen4 use 8,000 input / 500 output tokens (`Qwen3.5-35B-TP2-C1` uses 5,000 / 500), and Qwen3.8 uses 12,000 / 350.
 Accuracy scores 200 examples and enforces the recorded gate.
 `Qwen3.5-35B-TP2-Base` also fails when its server log does not show the FlyDSL GDN decode or, after the full
 performance phase, the SDMA all-reduce overlap, so a missing mori cannot pass silently.
@@ -479,11 +599,13 @@ comma-separated case IDs from the table below.
 The command exits nonzero for launch errors, incomplete requests, invalid results, or an accuracy regression. Logs, native JSON/HTML reports, and `summary.md` are written under the fresh output directory. Build provenance lists the source commits and installed package versions. Keep `QWEN4_WORK_ROOT` outside `/home` on hosts with limited home storage; Docker layers remain in the daemon's data root.
 Use a fresh `--output-dir` for each direct evaluator run. Ordinary evaluations retain model-specific report filenames; strict GSM8K runs use `gsm8k.json/html`.
 
-Default runs evaluate all cases with 128 fixed-length performance requests and 200 GSM8K examples each (the R-Fork case runs GSM8K only). The accuracy gate permits at most a 3% relative drop: `score >= recorded_reference * 0.97`; performance thresholds are advisory.
+Default serving runs use the performance workloads described above and 200 GSM8K examples each (the R-Fork case runs GSM8K only). The accuracy gate permits at most a 3% relative drop: `score >= recorded_reference * 0.97`; performance thresholds are advisory.
 
 
 | Case ID                 | Reference | Minimum correct / 200 |
 | ----------------------- | --------- | --------------------- |
+| Qwen4-35B-TP2-Base       | 97.0%     | 189                   |
+| Qwen4-35B-TP2-MTP        | 97.0%     | 189                   |
 | Qwen3.8-Flash-TP2-Base  | 98.0%     | 191                   |
 | Qwen3.8-Flash-TP2-MTP   | 98.5%     | 192                   |
 | Qwen3.8-Flash-TP2-RFork | 98.0%     | 191                   |
