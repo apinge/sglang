@@ -37,10 +37,10 @@ REPLAYSSM_SPEC=0
 if [[ "$MTP" == 1 && "$ENABLE_LINEAR_REPLAYSSM" == 1 ]]; then
   REPLAYSSM_SPEC=1
   [[ "$LINEAR_REPLAYSSM_CACHE_LEN" =~ ^[1-9][0-9]*$ ]] || {
-    echo "LINEAR_REPLAYSSM_CACHE_LEN must be an integer power of two >= 8" >&2; exit 2;
+    echo "LINEAR_REPLAYSSM_CACHE_LEN must be an integer power of two >= 16" >&2; exit 2;
   }
-  if (( LINEAR_REPLAYSSM_CACHE_LEN < 8 || (LINEAR_REPLAYSSM_CACHE_LEN & (LINEAR_REPLAYSSM_CACHE_LEN - 1)) != 0 )); then
-    echo "LINEAR_REPLAYSSM_CACHE_LEN must be a power of two >= 8 for four-token MTP" >&2
+  if (( LINEAR_REPLAYSSM_CACHE_LEN < 16 || (LINEAR_REPLAYSSM_CACHE_LEN & (LINEAR_REPLAYSSM_CACHE_LEN - 1)) != 0 )); then
+    echo "LINEAR_REPLAYSSM_CACHE_LEN must be a power of two >= 16 for compact ReplaySSM" >&2
     exit 2
   fi
 fi
