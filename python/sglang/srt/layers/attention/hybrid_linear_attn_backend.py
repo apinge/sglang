@@ -413,7 +413,9 @@ class MambaAttnBackendBase(AttentionBackend):
             dtype=start_indices.dtype,
         )
 
-        return indices.clamp(0, query_start_loc[-1] - 1)
+        # Tensor bound: a 0-dim tensor passed as clamp's scalar max is read
+        # back with .item(), a host sync in every tracked extend.
+        return torch.minimum(indices.clamp_(min=0), query_start_loc[-1] - 1)
 
     def _init_track_ssm_indices(
         self, mamba_cache_indices: torch.Tensor, forward_batch: ForwardBatch

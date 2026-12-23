@@ -50,6 +50,11 @@ def _small_copy_kernel(
 def try_small_copy(dsts, srcs):
     if len(dsts) < 2 or len(dsts) != len(srcs):
         return False
+    # ROCm: this host-side packing plus the Triton launch costs ~5x the
+    # grouped torch._foreach_copy_ fallback (MI308X, 6 tensors: 89 vs 18 us),
+    # and these copies sit right before graph replay.
+    if torch.version.hip is not None:
+        return False
     supported = (
         torch.bool,
         torch.uint8,

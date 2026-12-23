@@ -9,9 +9,49 @@ import torch
 
 from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
+    draft_topk1_from_ids,
     draft_topk1_postprocess,
+    split_argmax,
+    tp_sharded_argmax,
 )
 from sglang.test.test_utils import CustomTestCase
+
+
+class _SimulatedTpGroup:
+    """Single-process stand-in for a TP GroupCoordinator. The ranks run
+    tp_sharded_argmax twice: a recording pass stores every rank's send buffer,
+    and the replay pass gathers them in rank order."""
+
+    def __init__(self, world_size: int, sends: dict, rank: int):
+        self.world_size = world_size
+        self.sends = sends
+        self.rank = rank
+
+    def all_gather_into_tensor(self, output, input):
+        if len(self.sends) < self.world_size:
+            self.sends[self.rank] = input.clone()
+            output.zero_()
+        else:
+            output.copy_(torch.cat([self.sends[r] for r in range(self.world_size)]))
+
+
+def _simulated_tp_argmax(logits: torch.Tensor, world_size: int, vocab_size: int):
+    width = logits.shape[1] // world_size
+    sends = {}
+    results = []
+    for _ in range(2):
+        results = []
+        for rank in range(world_size):
+            start = rank * width
+            results.append(
+                tp_sharded_argmax(
+                    logits[:, start : start + width].contiguous(),
+                    vocab_start=start,
+                    valid_cols=max(0, min(width, vocab_size - start)),
+                    group=_SimulatedTpGroup(world_size, sends, rank),
+                )
+            )
+    return results
 
 
 def _make_logits_with_unique_argmax(
@@ -211,6 +251,64 @@ class TestSpecTopk1Triton(CustomTestCase):
             )
         with self.assertRaises(AssertionError):
             draft_topk1_postprocess(torch.empty((4, 16), device=self.device), positions)
+
+    def test_tp_sharded_argmax_matches_gathered_split_argmax(self):
+        configs = [
+            # (rows, world_size, shard width, vocab_size, dtype)
+            (3, 2, 124160, 248320, torch.bfloat16),
+            (6, 2, 8193, 16000, torch.float32),
+            (5, 4, 100, 333, torch.float16),
+        ]
+        for rows, world_size, width, vocab_size, dtype in configs:
+            with self.subTest(world_size=world_size, width=width, dtype=dtype):
+                g = torch.Generator(device=self.device).manual_seed(width)
+                logits = torch.randn(
+                    (rows, world_size * width), generator=g, device=self.device
+                ).to(dtype)
+                # Equal maxima on both sides of a rank boundary: lower id wins.
+                logits[0, width - 1] = 100.0
+                logits[0, width] = 100.0
+                # NaN never wins; the maximum sits on the last valid column.
+                logits[1, ::3] = float("nan")
+                logits[1, vocab_size - 1] = 90.0
+                # All -inf selects token 0 like a full-vocab argmax.
+                logits[2] = float("-inf")
+                # Padding past vocab_size must never win.
+                logits[:, vocab_size:] = 1000.0
+                expected = split_argmax(logits[:, :vocab_size].float())
+
+                for got in _simulated_tp_argmax(logits, world_size, vocab_size):
+                    torch.testing.assert_close(got, expected, rtol=0, atol=0)
+                self.assertEqual(expected[0].item(), width - 1)
+                self.assertEqual(expected[1].item(), vocab_size - 1)
+                self.assertEqual(expected[2].item(), 0)
+
+    def test_draft_topk1_from_ids_matches_postprocess_side_effects(self):
+        batch_size = 9
+        ids = torch.arange(batch_size, dtype=torch.long, device=self.device) * 7 + 3
+        positions = torch.arange(batch_size, dtype=torch.long, device=self.device)
+        backing = torch.full((batch_size, 4), -1, dtype=torch.long, device=self.device)
+
+        topk_p, topk_index = draft_topk1_from_ids(
+            ids, positions, backing, draft_token_column=2
+        )
+
+        torch.testing.assert_close(topk_index, ids[:, None], rtol=0, atol=0)
+        torch.testing.assert_close(topk_p, torch.ones_like(topk_p), rtol=0, atol=0)
+        expected_backing = torch.full_like(backing, -1)
+        expected_backing[:, 2] = ids
+        torch.testing.assert_close(backing, expected_backing, rtol=0, atol=0)
+        torch.testing.assert_close(
+            positions,
+            torch.arange(1, batch_size + 1, dtype=torch.long, device=self.device),
+            rtol=0,
+            atol=0,
+        )
+
+        # Without positions/draft tokens only the top-k outputs are written.
+        topk_p, topk_index = draft_topk1_from_ids(ids)
+        torch.testing.assert_close(topk_index, ids[:, None], rtol=0, atol=0)
+        torch.testing.assert_close(topk_p, torch.ones_like(topk_p), rtol=0, atol=0)
 
 
 if __name__ == "__main__":

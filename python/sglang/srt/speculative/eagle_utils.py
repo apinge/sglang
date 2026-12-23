@@ -11,6 +11,8 @@ from sglang.kernels.ops.speculative.spec_tree import (
     sgl_build_tree_kernel_efficient_triton,
     verify_tree_greedy_kernel_triton,
 )
+from sglang.kernels.ops.speculative.topk1 import split_argmax
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
     maybe_build_dsv4_verify_bundle,
 )
@@ -764,6 +766,36 @@ def eagle_sample(
 
     bs = len(batch.seq_lens)
     sampling_info = batch.sampling_info
+    num_rows = bs * verify_input.draft_token_num
+    use_rejection_sampling = get_spec().speculative_use_rejection_sampling
+    greedy = _verify_uses_greedy(
+        is_all_greedy=sampling_info.is_all_greedy,
+        is_cpu=_is_cpu,
+        is_hip=_is_hip,
+        is_xpu=_is_xpu,
+        use_rejection_sampling=use_rejection_sampling,
+    )
+    # A TP-sharded greedy verify returns argmax ids instead of the logits;
+    # gather the logits only when this batch needs more than the argmax.
+    greedy_ids = logits_output.next_token_greedy_ids
+    if logits_output.next_token_logits is None and (
+        not greedy
+        or sampling_info.acc_additive_penalties is not None
+        or sampling_info.acc_scaling_penalties is not None
+        or sampling_info.logit_bias is not None
+        or grammar_mask is not None
+        or batch.return_logprob
+        or SIMULATE_ACC_LEN > 0
+        or envs.SGLANG_SANITIZE_NAN_LOGITS.get()
+    ):
+        from sglang.srt.layers.logits_processor import (
+            gather_tp_sharded_next_token_logits,
+        )
+
+        gather_tp_sharded_next_token_logits(
+            logits_output, num_rows, batch.model_config.vocab_size
+        )
+        greedy_ids = None
     next_token_logits = logits_output.next_token_logits
 
     sanitize_nan_logits(next_token_logits, "verify: target model logits")
@@ -797,8 +829,7 @@ def eagle_sample(
         grammar_mask.apply(next_token_logits)
 
     candidates = verify_input.draft_token.reshape(bs, verify_input.draft_token_num)
-    predict_shape = list(next_token_logits.shape)[:-1]
-    predict = torch.zeros(predict_shape, dtype=torch.int32, device=device).flatten()
+    predict = torch.zeros((num_rows,), dtype=torch.int32, device=device)
     accept_index = torch.full(
         (bs, verify_input.max_tree_depth), -1, dtype=torch.int32, device=device
     )
@@ -806,15 +837,15 @@ def eagle_sample(
 
     # Sample tokens
     target_predict = None
-    use_rejection_sampling = get_spec().speculative_use_rejection_sampling
-    if _verify_uses_greedy(
-        is_all_greedy=sampling_info.is_all_greedy,
-        is_cpu=_is_cpu,
-        is_hip=_is_hip,
-        is_xpu=_is_xpu,
-        use_rejection_sampling=use_rejection_sampling,
-    ):
-        target_predict = torch.argmax(next_token_logits, dim=-1)
+    if greedy:
+        # ROCm: torch's row argmax is slow at full vocab width and has the
+        # tie-break issue the draft already avoids (#26358).
+        if greedy_ids is not None:
+            target_predict = greedy_ids[:num_rows]
+        elif _is_hip:
+            target_predict = split_argmax(next_token_logits)
+        else:
+            target_predict = torch.argmax(next_token_logits, dim=-1)
         target_predict = target_predict.reshape(bs, verify_input.draft_token_num)
         predict, accept_index, num_correct_drafts = verify_tree_greedy_func(
             predicts=predict,  # mutable
