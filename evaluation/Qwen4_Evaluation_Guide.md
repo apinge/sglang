@@ -27,8 +27,9 @@ Native SGLang and ATOM-SGLang share the same ROCm Python environment but select
 different aiter source trees. The current native Qwen3.8/gfx942 stack uses Python
 3.10, ROCm/HIP 7.14, ROCm Torch 2.12, Triton 3.8, and FlyDSL 0.6.0. Keep the
 existing Torch/HIP/Triton builds when changing aiter or PyHIP. The ATOM launcher
-now selects a 0.6.0-pinned upstream aiter candidate; this source selection is not
-a full-model validation of ATOM with the new stack.
+keeps the existing `/opt/aiter_main` checkout and uses the installed FlyDSL 0.6.0.
+That source snapshot pins 0.5.5 for installation; runtime compatibility with
+0.6.0 is checked separately, without reinstalling or replacing the checkout.
 
 The following revisions record the Qwen3.8/gfx942 compatibility work; they are
 reproducible validation snapshots, not a claim that the development branches or
@@ -37,7 +38,7 @@ installation manifests already contain every fix:
 | Component | Source checkout | Validation revision |
 | --- | --- | --- |
 | Native aiter | `/opt/aiter`, `apinge/aiter` | `f9deecf47ece51d446cc1f8c6acaf36e5ff1e74b` (local 0.6.0 follow-up to [PR #21](https://github.com/apinge/aiter/pull/21)) |
-| ATOM's newer aiter candidate | `/opt/aiter_main_1223`, `ROCm/aiter` | `7ee3ca0b5992f88fc2745820e8fcbcc057751819`; pins FlyDSL 0.6.0, pending ATOM full-model validation |
+| ATOM's aiter | `/opt/aiter_main`, `apinge/aiter:qwen_atom_sglang_1216` | `12eb26c682ee8a2df4199550294775083e9abac4`, used with installed FlyDSL 0.6.0 |
 | PyHIP | `/opt/pyhip`, based on `tingqli/pyhip:dev` | `5fbb58319a93b902665af0d2fd5cda2166812c6d` (local documentation follow-up to [PR #71](https://github.com/tingqli/pyhip/pull/71)) |
 | ATOM | `/opt/ATOM`, `apinge/ATOM:compat/qwen38-sglang-production-aiter` | `5aee8b1911e77c5f9697a72bbb4a81661e44baac` |
 
@@ -58,7 +59,7 @@ PyHIP GR read/QSA. SGLang's
 `test/registered/attention/test_gdn_flydsl_gfx942.py` also passed all four tests,
 covering backend selection and the decode/verify/prefill chains against Triton.
 Full-model correctness and performance still require the per-model evaluations
-below; this does not certify ATOM or every TP/shape.
+below; the separate ATOM smoke results are recorded in its launch section.
 
 ### Open GDN timing observation
 
@@ -153,9 +154,9 @@ that environment; it does not install missing dependencies for a bare Python set
 
    ```bash
    cd /opt
-   git clone https://github.com/ROCm/aiter.git /opt/aiter_main_1223
-   cd /opt/aiter_main_1223
-   git checkout --detach 7ee3ca0b5992f88fc2745820e8fcbcc057751819
+   git clone --branch qwen_atom_sglang_1216 https://github.com/apinge/aiter.git /opt/aiter_main
+   cd /opt/aiter_main
+   git checkout --detach 12eb26c682ee8a2df4199550294775083e9abac4
    git submodule sync --recursive
    git submodule update --init --recursive
    ```
@@ -164,9 +165,10 @@ that environment; it does not install missing dependencies for a bare Python set
    a second `pip install -e` of aiter is not needed. Keep both source trees and
    their native JIT directories separate. If a checkout already exists, verify
    its revision and preserve local changes instead of rerunning the clone block.
-   The local `/opt/aiter_main_1223` clone had an uninitialized CK submodule when
-   this update was recorded; initialize its submodules before launching ATOM.
-   The launcher reports the missing submodule and stops if it is still absent.
+   This snapshot's setup hook still pins FlyDSL 0.5.5. Do not run a second
+   `pip install -e` for it: that could downgrade the shared FlyDSL installation.
+   `PYTHONPATH`, `AITER_META_DIR`, and the separate JIT directory select its
+   source at runtime while the installed compiler remains 0.6.0.
 
    Clone ATOM's compatibility branch into a new `/opt/ATOM` directory:
 
@@ -214,14 +216,14 @@ that environment; it does not install missing dependencies for a bare Python set
 The ATOM evaluation uses the
 [apinge/ATOM `compat/qwen38-sglang-production-aiter` branch](https://github.com/apinge/ATOM/tree/compat/qwen38-sglang-production-aiter).
 It shares the production Python/Torch/HIP/Triton/FlyDSL environment while selecting
-the newer `/opt/aiter_main_1223` source by default. No venv is required for this
-source-tree switch. The earlier `/opt/aiter_main` snapshot at `12eb26c682ee`
-was evaluated with FlyDSL 0.5.5; that result does not validate it with 0.6.0.
+the existing `/opt/aiter_main` source by default. No venv is required for this
+source-tree switch. The source revision remains `12eb26c682ee`; only the shared
+FlyDSL installation changes from 0.5.5 to 0.6.0.
 
 | Launch mode | aiter Python/META source | Native JIT directory |
 | --- | --- | --- |
 | Native SGLang | `/opt/aiter` | `/opt/aiter/aiter/jit` by default |
-| ATOM-SGLang | `/opt/aiter_main_1223`, or `ATOM_AITER_ROOT` | a dedicated `aiter-jit` directory under the launcher's `STACK_CACHE` |
+| ATOM-SGLang | `/opt/aiter_main`, or `ATOM_AITER_ROOT` | a dedicated `aiter-jit` directory under the launcher's `STACK_CACHE` |
 
 The ATOM process uses one aiter for both SGLang's common components and the ATOM
 model backend. These settings do not load two aiter versions inside one worker,
@@ -243,9 +245,35 @@ checks Python 3.10, FlyDSL 0.6.0 and the selected aiter source before launching.
 The default cache name includes the checkout's Git revision and `flydsl060`,
 separating it from the previous 0.5.5 cache. Set a new `ATOM_CACHE_ROOT` after
 uncommitted kernel edits, for a source archive without Git metadata, or after
-other compiler/base changes. Full ATOM model startup and accuracy on the new
-candidate remain to be checked manually; it is not added to native SGLang CI.
+other compiler/base changes. ATOM evaluation remains a manual check and is not
+added to native SGLang CI.
 `AITER_JIT_DIR` is an output/load directory; it may live outside the source tree.
+
+Manual validation on 2026-12-23 kept `/opt/aiter_main` at `12eb26c682ee` and
+ATOM at `5aee8b1911e7`, with installed FlyDSL 0.6.0 and the unchanged
+Python 3.10/Torch/HIP/Triton stack:
+
+- `ATOM/tests/test_aiter_flydsl_gdn.py`, selecting prefill/decode tests: 28
+  passed, including state updates and mixed-padding graph replay.
+- The actual TP2 + MTP launcher started on GPUs 6,7. Health returned 200;
+  logs confirmed the ATOM model implementation, FlyDSL GDN prefill and QSA
+  prefill, and the `/opt/aiter_main` source.
+- A short arithmetic request returned `42`; a 12,025-token context request
+  returned the exact marker from its beginning. Both finished with `stop`.
+- The original `check_acc_long_oai.py` request (`xhigh`, 4096-token budget)
+  exhausted its budget with repeated reasoning and no final answer. A separate
+  0.6.0 run at `temperature=0`, `seed=1234` returned a coherent answer and
+  finished with `stop` after 1503 completion tokens. An isolated 0.5.5 server
+  using those same fixed request parameters also exhausted 4096 tokens without
+  a final answer. Budget exhaustion was therefore not unique to 0.6.0; the
+  generations were not identical, and the original request is not recorded as
+  an unconditional accuracy pass.
+
+The 0.5.5 comparison used a separate venv; the shared installation stayed at
+0.6.0. This verifies startup and selected functional paths, not full-model
+accuracy or performance equivalence. The native GDN timing concern above remains
+open. Test servers were stopped after validation; the launcher remains available
+for manual performance testing.
 
 Defaults are GPUs 6,7, port 7080, TP2/EP1, context length 16384, and Qwen3 reasoning
 parsing. `ATOM_VISIBLE_DEVICES`, `ATOM_AITER_ROOT`, `PORT`, `MODEL_PATH`, `ATOM_CACHE_ROOT` and

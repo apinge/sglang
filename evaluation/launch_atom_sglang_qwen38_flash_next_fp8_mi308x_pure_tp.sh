@@ -10,7 +10,7 @@ export MODEL_PATH="${MODEL_PATH:-/models/Qwen3.8-Flash-Next-PTPC-FP8-PLE-BF16}"
 export HIP_VISIBLE_DEVICES="${ATOM_VISIBLE_DEVICES:-6,7}"
 export CUDA_VISIBLE_DEVICES="$HIP_VISIBLE_DEVICES"
 export GPU_ARCHS=gfx942
-ATOM_AITER_ROOT="${ATOM_AITER_ROOT:-/opt/aiter_main_1223}"
+ATOM_AITER_ROOT="${ATOM_AITER_ROOT:-/opt/aiter_main}"
 if [[ ! -f "$ATOM_AITER_ROOT/aiter/__init__.py" || ! -d "$ATOM_AITER_ROOT/csrc" ]]; then
   printf 'ATOM aiter checkout is incomplete: %s\n' "$ATOM_AITER_ROOT" >&2
   exit 1
