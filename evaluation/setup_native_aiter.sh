@@ -21,6 +21,7 @@ unset HIP_KITTENS_DIR OPUS_GEN_CO_DIR _native_sglang_python
 # Python's current directory can precede PYTHONPATH. Check without importing
 # aiter or initializing the GPU, so another checkout cannot silently win.
 "${1:-${SERVER_PYTHON:-python3}}" - <<'PY'
+import importlib.metadata as metadata
 import importlib.util
 import os
 from pathlib import Path
@@ -34,4 +35,10 @@ if actual != expected:
         "Run this launcher outside another aiter checkout."
     )
 print(f"Native aiter: {actual}; JIT: {os.environ['AITER_JIT_DIR']}", flush=True)
+for package in ("torch", "triton", "flydsl", "pyhip"):
+    try:
+        version = metadata.version(package)
+    except metadata.PackageNotFoundError:
+        version = "not installed"
+    print(f"Native runtime {package}: {version}", flush=True)
 PY

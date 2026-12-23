@@ -24,9 +24,11 @@ Qwen4 35B + MTP
 ## Set Environment
 
 Native SGLang and ATOM-SGLang share the same ROCm Python environment but select
-different aiter source trees. The current shared-stack validation uses Python 3.10,
-ROCm/HIP 7.14, ROCm Torch 2.12, Triton 3.8, and FlyDSL 0.5.5. Keep the existing
-Torch/HIP/Triton builds when changing aiter or PyHIP.
+different aiter source trees. The current native Qwen3.8/gfx942 stack uses Python
+3.10, ROCm/HIP 7.14, ROCm Torch 2.12, Triton 3.8, and FlyDSL 0.6.0. Keep the
+existing Torch/HIP/Triton builds when changing aiter or PyHIP. The ATOM launcher
+now selects a 0.6.0-pinned upstream aiter candidate; this source selection is not
+a full-model validation of ATOM with the new stack.
 
 The following revisions record the Qwen3.8/gfx942 compatibility work; they are
 reproducible validation snapshots, not a claim that the development branches or
@@ -34,15 +36,52 @@ installation manifests already contain every fix:
 
 | Component | Source checkout | Validation revision |
 | --- | --- | --- |
-| Native aiter | `/opt/aiter`, `apinge/aiter` | `f1b5d383ff8b74620a6fc56a59b8775bd8fcbb84` ([PR #21](https://github.com/apinge/aiter/pull/21)) |
-| ATOM's newer aiter | `/opt/aiter_main`, `apinge/aiter:qwen_atom_sglang_1216` | `12eb26c682ee8a2df4199550294775083e9abac4` |
-| PyHIP | `/opt/pyhip`, based on `tingqli/pyhip:dev` | `a14f7962d810f915832c1c0e429b7f8f2bd41b95` in `apinge/pyhip` ([PR #71](https://github.com/tingqli/pyhip/pull/71)) |
+| Native aiter | `/opt/aiter`, `apinge/aiter` | `f9deecf47ece51d446cc1f8c6acaf36e5ff1e74b` (local 0.6.0 follow-up to [PR #21](https://github.com/apinge/aiter/pull/21)) |
+| ATOM's newer aiter candidate | `/opt/aiter_main_1223`, `ROCm/aiter` | `7ee3ca0b5992f88fc2745820e8fcbcc057751819`; pins FlyDSL 0.6.0, pending ATOM full-model validation |
+| PyHIP | `/opt/pyhip`, based on `tingqli/pyhip:dev` | `5fbb58319a93b902665af0d2fd5cda2166812c6d` (local documentation follow-up to [PR #71](https://github.com/tingqli/pyhip/pull/71)) |
 | ATOM | `/opt/ATOM`, `apinge/ATOM:compat/qwen38-sglang-production-aiter` | `5aee8b1911e77c5f9697a72bbb4a81661e44baac` |
 
-The aiter revision includes the FlyDSL API and MoE broadcast-view fixes. The PyHIP
-revision includes the GR read `aux` API fix. Import success or a short request
-alone does not cover long-prefill kernels; keep the per-model accuracy and
-performance checks below as separate validation.
+The native aiter revision includes the FlyDSL API and MoE broadcast-view fixes,
+0.6.0 dependency pins, and deferred gfx1250 FMHA imports so its removed legacy
+allocator does not block gfx942 initialization. The PyHIP revision retains the
+GR read `aux` API fix and documents the 0.6.0 checks; its kernel behavior is unchanged.
+
+As recorded on 2026-12-23, both companion PRs are still open and the two new local
+commits above have not been pushed. Do not assume they can be fetched from GitHub
+or used by remote CI yet. The native aiter/PyHIP install commands below reuse the
+prepared local checkouts. For a new machine, transfer those commits or wait until
+the matching refs are published before installing the 0.6.0 stack.
+
+Selected native checks passed with global FlyDSL 0.6.0: FP8/BF16 MoE (including
+T=16384), GDN decode/verify/prefill, K5 state/snapshot variants, FP8 GEMM, and
+PyHIP GR read/QSA. SGLang's
+`test/registered/attention/test_gdn_flydsl_gfx942.py` also passed all four tests,
+covering backend selection and the decode/verify/prefill chains against Triton.
+Full-model correctness and performance still require the per-model evaluations
+below; this does not certify ATOM or every TP/shape.
+
+### Open GDN timing observation
+
+The upgrade proceeds with a recorded concern at **batch=8, pad=1** (seven active
+requests and one `state_index=-1` slot). For TP2, Hk=8/Hv=24 and K=V=128, the
+affected candidates are `gdn_decode_fused_h8x24_d128_c1_4w8x8_z` (fused) and
+`gdn_decode_fused_h8x24_d128_c0_4w8x8` (packed), from aiter's
+`aiter/ops/flydsl/kernels/gdn_decode_fused.py`.
+
+| Batch | Padding slots | Fused latency change, 0.6.0 vs 0.5.5 | Packed latency change |
+| ---: | ---: | ---: | ---: |
+| 1 | 0 | +2.72% | -3.71% |
+| 8 | 0 | -3.25% | -6.67% |
+| 8 | 1 | +8.38% | +6.75% |
+
+These are three-run medians from the operator test. Fixed-input CUDA Graph
+checks also measured slower values, but repeated runs of the same version
+drifted substantially. This is an open performance concern, not an established
+regression for all batch=8 requests or evidence of non-regression. Other batch
+sizes were not swept. The full record is in the native aiter checkout at
+`docs/flydsl_060_qwen38_gfx942.md`; keep full-model throughput/TPOT checks separate.
+
+### Installation
 
 For an already prepared environment, skip reinstallation and use the launchers
 in the next section. The clone commands below are for **new directories only**;
@@ -54,16 +93,13 @@ that environment; it does not install missing dependencies for a bare Python set
    ```text
    rocm/ali-private:ubuntu22.04_rocm7.14.0_cp310_torch2.12.0_sglang_d0a5b96_aiter_b7aed05_20261020
    ```
-2. Install the native aiter snapshot:
+2. Install the prepared native aiter snapshot:
    ```bash
-   cd /opt
-   git clone https://github.com/apinge/aiter.git -b qwen38-flash-next-dev /opt/aiter
    cd /opt/aiter
-   git fetch origin f1b5d383ff8b74620a6fc56a59b8775bd8fcbb84
-   git checkout --detach f1b5d383ff8b74620a6fc56a59b8775bd8fcbb84
+   git merge-base --is-ancestor f9deecf47ece51d446cc1f8c6acaf36e5ff1e74b HEAD
    git submodule sync --recursive
    git submodule update --init --recursive
-   python -m pip install --no-deps flydsl==0.5.5
+   python -m pip install --no-deps flydsl==0.6.0
    AITER_USE_SYSTEM_TRITON=1 PREBUILD_KERNELS=0 \
      python -m pip install --no-deps --no-build-isolation -e .
    ```
@@ -71,15 +107,12 @@ that environment; it does not install missing dependencies for a bare Python set
    Triton. Its editable-install hook can also install its pinned FlyDSL even when
    pip receives `--no-deps`, so check out the compatible source before installing.
    Do not upgrade Python merely to match a newer Triton installation script;
-   the shared stack above was run with the existing Python 3.10/Triton 3.8 build.
+   the native checks above used the existing Python 3.10/Triton 3.8 build.
 
-3. Install the PyHIP snapshot containing the GR read fix:
+3. Install the prepared PyHIP snapshot containing the GR read fix:
    ```bash
-    cd /opt
-    git clone https://github.com/apinge/pyhip.git /opt/pyhip
     cd /opt/pyhip
-    git fetch origin a14f7962d810f915832c1c0e429b7f8f2bd41b95
-    git checkout --detach a14f7962d810f915832c1c0e429b7f8f2bd41b95
+    git merge-base --is-ancestor 5fbb58319a93b902665af0d2fd5cda2166812c6d HEAD
     python -m pip install --no-deps --no-build-isolation -e .
     cd ..
    ```
@@ -120,9 +153,9 @@ that environment; it does not install missing dependencies for a bare Python set
 
    ```bash
    cd /opt
-   git clone --branch qwen_atom_sglang_1216 https://github.com/apinge/aiter.git /opt/aiter_main
-   cd /opt/aiter_main
-   git checkout --detach 12eb26c682ee8a2df4199550294775083e9abac4
+   git clone https://github.com/ROCm/aiter.git /opt/aiter_main_1223
+   cd /opt/aiter_main_1223
+   git checkout --detach 7ee3ca0b5992f88fc2745820e8fcbcc057751819
    git submodule sync --recursive
    git submodule update --init --recursive
    ```
@@ -131,6 +164,9 @@ that environment; it does not install missing dependencies for a bare Python set
    a second `pip install -e` of aiter is not needed. Keep both source trees and
    their native JIT directories separate. If a checkout already exists, verify
    its revision and preserve local changes instead of rerunning the clone block.
+   The local `/opt/aiter_main_1223` clone had an uninitialized CK submodule when
+   this update was recorded; initialize its submodules before launching ATOM.
+   The launcher reports the missing submodule and stops if it is still absent.
 
    Clone ATOM's compatibility branch into a new `/opt/ATOM` directory:
 
@@ -178,12 +214,14 @@ that environment; it does not install missing dependencies for a bare Python set
 The ATOM evaluation uses the
 [apinge/ATOM `compat/qwen38-sglang-production-aiter` branch](https://github.com/apinge/ATOM/tree/compat/qwen38-sglang-production-aiter).
 It shares the production Python/Torch/HIP/Triton/FlyDSL environment while selecting
-the newer `/opt/aiter_main` source. No venv is required for this source-tree switch.
+the newer `/opt/aiter_main_1223` source by default. No venv is required for this
+source-tree switch. The earlier `/opt/aiter_main` snapshot at `12eb26c682ee`
+was evaluated with FlyDSL 0.5.5; that result does not validate it with 0.6.0.
 
 | Launch mode | aiter Python/META source | Native JIT directory |
 | --- | --- | --- |
 | Native SGLang | `/opt/aiter` | `/opt/aiter/aiter/jit` by default |
-| ATOM-SGLang | `/opt/aiter_main` | a dedicated `aiter-jit` directory under the launcher's `STACK_CACHE` |
+| ATOM-SGLang | `/opt/aiter_main_1223`, or `ATOM_AITER_ROOT` | a dedicated `aiter-jit` directory under the launcher's `STACK_CACHE` |
 
 The ATOM process uses one aiter for both SGLang's common components and the ATOM
 model backend. These settings do not load two aiter versions inside one worker,
@@ -198,14 +236,19 @@ bash evaluation/launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh
 ```
 
 This launcher explicitly selects `SGLANG_PLUGINS=atom_sglang` and sets both external model and
-multimodal processor packages to `atom.plugin.sglang.models`. It places `/opt/aiter_main`
+multimodal processor packages to `atom.plugin.sglang.models`. It places `ATOM_AITER_ROOT`
 first on `PYTHONPATH`, sets `AITER_META_DIR` to that root and `CK_DIR` to its
 `3rdparty/composable_kernel` submodule, isolates its compiler caches, and
-checks Python 3.10, FlyDSL 0.5.5 and the selected aiter source before launching.
+checks Python 3.10, FlyDSL 0.6.0 and the selected aiter source before launching.
+The default cache name includes the checkout's Git revision and `flydsl060`,
+separating it from the previous 0.5.5 cache. Set a new `ATOM_CACHE_ROOT` after
+uncommitted kernel edits, for a source archive without Git metadata, or after
+other compiler/base changes. Full ATOM model startup and accuracy on the new
+candidate remain to be checked manually; it is not added to native SGLang CI.
 `AITER_JIT_DIR` is an output/load directory; it may live outside the source tree.
 
 Defaults are GPUs 6,7, port 7080, TP2/EP1, context length 16384, and Qwen3 reasoning
-parsing. `ATOM_VISIBLE_DEVICES`, `PORT`, `MODEL_PATH`, `ATOM_CACHE_ROOT` and
+parsing. `ATOM_VISIBLE_DEVICES`, `ATOM_AITER_ROOT`, `PORT`, `MODEL_PATH`, `ATOM_CACHE_ROOT` and
 `ATOM_LOG_FILE` provide explicit overrides. Choose a different port when comparing
 two servers, and pass the same port to the clients, for example:
 
@@ -235,10 +278,12 @@ overrides. `NATIVE_AITER_ROOT` and `NATIVE_AITER_JIT_DIR` select another native
 checkout or JIT directory. The root must be a complete source checkout with
 `aiter/__init__.py` and `csrc/`.
 
-The helper prints the resolved aiter path without importing it or initializing the
-GPU. If another checkout in the current directory wins Python's import resolution,
+The helper prints the resolved aiter path and installed Torch/Triton/FlyDSL/PyHIP
+versions without importing the GPU backends or initializing the GPU. It does not
+force a FlyDSL version over the selected companion ref's dependency pin.
+If another checkout in the current directory wins Python's import resolution,
 it stops instead of mixing that Python code with native META/JIT resources. Run
-from `/opt/sglang` or `evaluation/`, not from `/opt/aiter_main`.
+from `/opt/sglang` or `evaluation/`, not from another aiter checkout.
 
 In the current SGLang version, an unset or empty `SGLANG_PLUGINS` loads all installed plugins,
 including a globally installed ATOM plugin. Clearing only the two external package variables

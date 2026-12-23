@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Qwen3.8 Flash Next PTPC FP8, SGLang scheduler + ATOM model backend.
 # MI308X GPUs 6,7 by default, pure TP2 (EP1), with BF16 MTP.
-# Override devices with ATOM_VISIBLE_DEVICES and the HTTP port with PORT.
+# Override devices with ATOM_VISIBLE_DEVICES, the HTTP port with PORT,
+# and the FlyDSL 0.6.0-compatible source with ATOM_AITER_ROOT.
 # Launch: bash /opt/sglang/evaluation/launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh
 set -euo pipefail
 PYTHON_BIN="${PYTHON_BIN:-/usr/bin/python}"
@@ -9,16 +10,24 @@ export MODEL_PATH="${MODEL_PATH:-/models/Qwen3.8-Flash-Next-PTPC-FP8-PLE-BF16}"
 export HIP_VISIBLE_DEVICES="${ATOM_VISIBLE_DEVICES:-6,7}"
 export CUDA_VISIBLE_DEVICES="$HIP_VISIBLE_DEVICES"
 export GPU_ARCHS=gfx942
-export PYTHONPATH=/opt/aiter_main:/opt/ATOM:/opt/sglang/python
-export AITER_META_DIR=/opt/aiter_main
-export CK_DIR=/opt/aiter_main/3rdparty/composable_kernel
+ATOM_AITER_ROOT="${ATOM_AITER_ROOT:-/opt/aiter_main_1223}"
+if [[ ! -f "$ATOM_AITER_ROOT/aiter/__init__.py" || ! -d "$ATOM_AITER_ROOT/csrc" ]]; then
+  printf 'ATOM aiter checkout is incomplete: %s\n' "$ATOM_AITER_ROOT" >&2
+  exit 1
+fi
+ATOM_AITER_ROOT="$(cd -- "$ATOM_AITER_ROOT" && pwd -P)"
+export ATOM_AITER_ROOT
+export PYTHONPATH="$ATOM_AITER_ROOT:/opt/ATOM:/opt/sglang/python"
+export AITER_META_DIR="$ATOM_AITER_ROOT"
+export CK_DIR="$ATOM_AITER_ROOT/3rdparty/composable_kernel"
 unset HIP_KITTENS_DIR OPUS_GEN_CO_DIR
 export AITER_USE_SYSTEM_TRITON=1
 export AITER_MAX_JOBS="${AITER_MAX_JOBS:-32}"
 
-# Keep Python 3.10 and the ROCm Torch/Triton base; FlyDSL is 0.5.5.
-# Use a new cache root when changing this compiler/source combination.
-STACK_CACHE="${ATOM_CACHE_ROOT:-/opt/cache/atom-sglang/aiter-12eb26c682ee-py310-torch212-rocm714-triton38-flydsl055}"
+# Keep Python 3.10 and the ROCm Torch/Triton base; FlyDSL is 0.6.0.
+# Use a new cache root after local source edits or other compiler/base changes.
+_atom_aiter_revision="$(git -C "$ATOM_AITER_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unversioned)"
+STACK_CACHE="${ATOM_CACHE_ROOT:-/opt/cache/atom-sglang/aiter-${_atom_aiter_revision}-py310-torch212-rocm714-triton38-flydsl060}"
 export AITER_JIT_DIR="$STACK_CACHE/aiter-jit"
 export TRITON_CACHE_DIR="$STACK_CACHE/triton"
 export FLYDSL_RUNTIME_CACHE_DIR="$STACK_CACHE/flydsl"
@@ -28,8 +37,12 @@ export TORCHINDUCTOR_CACHE_DIR="$STACK_CACHE/torch-inductor"
 export TORCH_EXTENSIONS_DIR="$STACK_CACHE/torch-extensions"
 LOG_DIR="${ATOM_LOG_DIR:-/opt/aiter-stacks/logs}"
 LOG_FILE="${ATOM_LOG_FILE:-$LOG_DIR/atom-sglang-$(date -u +%Y%m%dT%H%M%SZ)-$$.log}"
+if [[ ! -d "$CK_DIR/include/ck" ]]; then
+  printf 'ATOM aiter CK submodule is missing: %s\nRun: git -C "%s" submodule update --init --recursive\n' \
+    "$CK_DIR" "$ATOM_AITER_ROOT" >&2
+  exit 1
+fi
 mkdir -p "$STACK_CACHE" "$(dirname "$LOG_FILE")"
-test -d "$CK_DIR/include/ck"
 cd /opt/sglang
 
 export SGLANG_PLUGINS=atom_sglang
@@ -54,12 +67,15 @@ fi
 "$PYTHON_BIN" - <<'PY'
 import importlib.metadata as metadata
 import importlib.util
+import os
 import sys
+from pathlib import Path
 
 assert sys.version_info[:2] == (3, 10), sys.version
-assert metadata.version("flydsl") == "0.5.5", metadata.version("flydsl")
+assert metadata.version("flydsl") == "0.6.0", metadata.version("flydsl")
 aiter = importlib.util.find_spec("aiter")
-assert aiter is not None and aiter.origin == "/opt/aiter_main/aiter/__init__.py", aiter
+expected = Path(os.environ["AITER_META_DIR"], "aiter", "__init__.py").resolve()
+assert aiter is not None and aiter.origin and Path(aiter.origin).resolve() == expected, (aiter, expected)
 print(f"Python: {sys.executable}; aiter source: {aiter.origin}", flush=True)
 for package in ("torch", "triton", "flydsl", "transformers"):
     print(f"{package}: {metadata.version(package)}", flush=True)
