@@ -3,6 +3,8 @@
 # Examples (other settings stay the same):
 #   MAMBA_SSM_DTYPE=float32 bash evaluation/launch_qwen38_flash_next_fp8_mi308x_pure_tp_4_or_8_or_2.sh
 #   MAMBA_SSM_DTYPE=bfloat16 bash evaluation/launch_qwen38_flash_next_fp8_mi308x_pure_tp_4_or_8_or_2.sh
+#   ENABLE_LINEAR_REPLAYSSM=0 bash evaluation/launch_qwen38_flash_next_fp8_mi308x_pure_tp_4_or_8_or_2.sh
+#   MTP=0 bash evaluation/launch_qwen38_flash_next_fp8_mi308x_pure_tp_4_or_8_or_2.sh
 set -euo pipefail
 # In Docker image that ships both pure SGLang and the ATOM sglang plugin,
 # By default, during the sglang server launch, ATOM sglang plugin will be loaded automatically.
@@ -14,9 +16,33 @@ unset SGLANG_EXTERNAL_MODEL_PACKAGE
 unset SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# Load this checkout when another SGLang install is present in the environment.
+export PYTHONPATH="${SCRIPT_DIR}/../python${PYTHONPATH:+:${PYTHONPATH}}"
+# Respect caller GPU selection before both the preflight and the server launch.
+if [[ -n "${HIP_VISIBLE_DEVICES:-}" && -z "${CUDA_VISIBLE_DEVICES:-}" ]]; then
+  export CUDA_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES}"
+elif [[ -n "${CUDA_VISIBLE_DEVICES:-}" && -z "${HIP_VISIBLE_DEVICES:-}" ]]; then
+  export HIP_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES}"
+fi
 PLE_OFFLOAD_EMBEDDING="${PLE_OFFLOAD_EMBEDDING:-0}"
 MTP="${MTP:-1}"
 [[ "$MTP" == 0 || "$MTP" == 1 ]] || { echo "MTP must be 0 or 1" >&2; exit 2; }
+ENABLE_LINEAR_REPLAYSSM="${ENABLE_LINEAR_REPLAYSSM:-1}"
+[[ "$ENABLE_LINEAR_REPLAYSSM" == 0 || "$ENABLE_LINEAR_REPLAYSSM" == 1 ]] || {
+  echo "ENABLE_LINEAR_REPLAYSSM must be 0 or 1" >&2; exit 2;
+}
+LINEAR_REPLAYSSM_CACHE_LEN="${LINEAR_REPLAYSSM_CACHE_LEN:-16}"
+REPLAYSSM_SPEC=0
+if [[ "$MTP" == 1 && "$ENABLE_LINEAR_REPLAYSSM" == 1 ]]; then
+  REPLAYSSM_SPEC=1
+  [[ "$LINEAR_REPLAYSSM_CACHE_LEN" =~ ^[1-9][0-9]*$ ]] || {
+    echo "LINEAR_REPLAYSSM_CACHE_LEN must be an integer power of two >= 8" >&2; exit 2;
+  }
+  if (( LINEAR_REPLAYSSM_CACHE_LEN < 8 || (LINEAR_REPLAYSSM_CACHE_LEN & (LINEAR_REPLAYSSM_CACHE_LEN - 1)) != 0 )); then
+    echo "LINEAR_REPLAYSSM_CACHE_LEN must be a power of two >= 8 for four-token MTP" >&2
+    exit 2
+  fi
+fi
 LOG_FILE="${LOG_FILE:-${SCRIPT_DIR}/logs/qwen3.8_flash_next_fp8_mi308x_pure_tp_4_or_8_pleoffload${PLE_OFFLOAD_EMBEDDING}_$(date -u +%Y%m%dT%H%M%SZ).log}"
 mkdir -p "$(dirname -- "${LOG_FILE}")"
 # Capture both this script's preflight checks and all sglang serve output.
@@ -47,8 +73,17 @@ MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-32}"
 CUDA_GRAPH_MAX_BS_DECODE="${CUDA_GRAPH_MAX_BS_DECODE:-32}"
 # PTPC padding is applied after TP slicing; pass the alignment to the server.
 export AITER_MOE_PADDING_SIZE="${AITER_MOE_PADDING_SIZE:-64}"
-# Select the public prefill backend; use triton for the control run.
-LINEAR_ATTN_PREFILL_BACKEND="${LINEAR_ATTN_PREFILL_BACKEND:-aiter}"
+# Spec ReplaySSM uses its own Triton verify kernels. Ordinary MTP/non-MTP
+# retains the existing AITER defaults when replay is inactive.
+LINEAR_ATTN_DECODE_BACKEND=aiter
+LINEAR_ATTN_VERIFY_BACKEND=aiter
+if (( REPLAYSSM_SPEC )); then
+  LINEAR_ATTN_DECODE_BACKEND=triton
+  LINEAR_ATTN_VERIFY_BACKEND=triton
+fi
+# Prefill is independently selectable; default to the original Triton path
+# for replay runs so the initial integration check uses one linear backend.
+LINEAR_ATTN_PREFILL_BACKEND="${LINEAR_ATTN_PREFILL_BACKEND:-${LINEAR_ATTN_DECODE_BACKEND}}"
 case "${LINEAR_ATTN_PREFILL_BACKEND}" in
   triton|aiter)
     ;;
@@ -146,8 +181,12 @@ printf 'GR read: installed PyHIP enabled=%s; TP=%s; AITER_MOE_PADDING_SIZE=%s; L
   "${SGLANG_GR_READ_FLYDSL}" "${TP_SIZE}" "${AITER_MOE_PADDING_SIZE}" \
   "${LINEAR_ATTN_PREFILL_BACKEND}"
 printf 'SSM state dtype: %s (extra CLI arguments may override script defaults)\n' "${MAMBA_SSM_DTYPE}"
-# export CUDA_VISIBLE_DEVICES=4,5,6,7
-# export HIP_VISIBLE_DEVICES=4,5,6,7
+printf 'MTP=%s; ReplaySSM spec=%s (requested=%s, L=%s); linear decode=%s verify=%s prefill=%s\n' \
+  "$MTP" "$REPLAYSSM_SPEC" "$ENABLE_LINEAR_REPLAYSSM" "$LINEAR_REPLAYSSM_CACHE_LEN" \
+  "$LINEAR_ATTN_DECODE_BACKEND" "$LINEAR_ATTN_VERIFY_BACKEND" "$LINEAR_ATTN_PREFILL_BACKEND"
+if [[ "$MTP" == 0 && "$ENABLE_LINEAR_REPLAYSSM" == 1 ]]; then
+  echo 'MTP=0: skipping spec ReplaySSM; using ordinary non-speculative inference.'
+fi
 command=(
   "${SERVER_PYTHON:-python}" -m sglang.launch_server
   --model-path "${MODEL_PATH}"
@@ -159,9 +198,9 @@ command=(
   --attention-backend aiter
   --moe-runner-backend aiter
   --linear-attn-backend triton
-  --linear-attn-decode-backend aiter
+  --linear-attn-decode-backend "${LINEAR_ATTN_DECODE_BACKEND}"
   --linear-attn-prefill-backend "${LINEAR_ATTN_PREFILL_BACKEND}"
-  --linear-attn-verify-backend aiter
+  --linear-attn-verify-backend "${LINEAR_ATTN_VERIFY_BACKEND}"
   --kv-cache-dtype auto
   --chunked-prefill-size "${CHUNKED_PREFILL_SIZE}"
   --watchdog-timeout 1200
@@ -176,6 +215,12 @@ if [[ "$MTP" == 1 ]]; then
   command+=(--speculative-algorithm EAGLE --speculative-num-steps 3
             --speculative-eagle-topk 1 --speculative-num-draft-tokens 4
             --speculative-moe-runner-backend aiter)
+fi
+
+if (( REPLAYSSM_SPEC )); then
+  command+=(--enable-linear-replayssm-spec
+            --linear-replayssm-cache-len "${LINEAR_REPLAYSSM_CACHE_LEN}"
+            --mamba-radix-cache-strategy extra_buffer)
 fi
 
 # Use an explicit negative flag for the control run so the A/B result cannot be
