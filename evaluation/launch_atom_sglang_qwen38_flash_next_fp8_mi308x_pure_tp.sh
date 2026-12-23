@@ -24,17 +24,20 @@ unset HIP_KITTENS_DIR OPUS_GEN_CO_DIR
 export AITER_USE_SYSTEM_TRITON=1
 export AITER_MAX_JOBS="${AITER_MAX_JOBS:-32}"
 
-# Keep Python 3.10 and the ROCm Torch/Triton base; FlyDSL is 0.6.0.
-# Use a new cache root after local source edits or other compiler/base changes.
-_atom_aiter_revision="$(git -C "$ATOM_AITER_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unversioned)"
-STACK_CACHE="${ATOM_CACHE_ROOT:-/opt/cache/atom-sglang/aiter-${_atom_aiter_revision}-py310-torch212-rocm714-triton38-flydsl060}"
-export AITER_JIT_DIR="$STACK_CACHE/aiter-jit"
-export TRITON_CACHE_DIR="$STACK_CACHE/triton"
-export FLYDSL_RUNTIME_CACHE_DIR="$STACK_CACHE/flydsl"
-export FLYDSL_AUTOTUNE_CACHE_DIR="$STACK_CACHE/flydsl-autotune"
-export AITER_FLYDSL_AOT_CACHE_DIR="$STACK_CACHE/flydsl-aot"
-export TORCHINDUCTOR_CACHE_DIR="$STACK_CACHE/torch-inductor"
-export TORCH_EXTENSIONS_DIR="$STACK_CACHE/torch-extensions"
+# Native HIP/C++ extensions belong to this aiter checkout and base stack.
+# Keep them reusable when only FlyDSL or its compiler cache changes.
+export AITER_JIT_DIR="${ATOM_AITER_JIT_DIR:-$ATOM_AITER_ROOT/aiter/jit}"
+
+# FlyDSL/Triton use their own cache keys and default locations. An explicit
+# test-cache override relocates compiler caches without moving native .so files.
+if [[ -n "${ATOM_CACHE_ROOT:-}" ]]; then
+  export TRITON_CACHE_DIR="$ATOM_CACHE_ROOT/triton"
+  export FLYDSL_RUNTIME_CACHE_DIR="$ATOM_CACHE_ROOT/flydsl"
+  export FLYDSL_AUTOTUNE_CACHE_DIR="$ATOM_CACHE_ROOT/flydsl-autotune"
+  export AITER_FLYDSL_AOT_CACHE_DIR="$ATOM_CACHE_ROOT/flydsl-aot"
+  export TORCHINDUCTOR_CACHE_DIR="$ATOM_CACHE_ROOT/torch-inductor"
+  export TORCH_EXTENSIONS_DIR="$ATOM_CACHE_ROOT/torch-extensions"
+fi
 LOG_DIR="${ATOM_LOG_DIR:-/opt/aiter-stacks/logs}"
 LOG_FILE="${ATOM_LOG_FILE:-$LOG_DIR/atom-sglang-$(date -u +%Y%m%dT%H%M%SZ)-$$.log}"
 if [[ ! -d "$CK_DIR/include/ck" ]]; then
@@ -42,7 +45,7 @@ if [[ ! -d "$CK_DIR/include/ck" ]]; then
     "$CK_DIR" "$ATOM_AITER_ROOT" >&2
   exit 1
 fi
-mkdir -p "$STACK_CACHE" "$(dirname "$LOG_FILE")"
+mkdir -p "$AITER_JIT_DIR" "$(dirname "$LOG_FILE")"
 cd /opt/sglang
 
 export SGLANG_PLUGINS=atom_sglang
@@ -77,6 +80,7 @@ aiter = importlib.util.find_spec("aiter")
 expected = Path(os.environ["AITER_META_DIR"], "aiter", "__init__.py").resolve()
 assert aiter is not None and aiter.origin and Path(aiter.origin).resolve() == expected, (aiter, expected)
 print(f"Python: {sys.executable}; aiter source: {aiter.origin}", flush=True)
+print(f"AITER native JIT: {os.environ['AITER_JIT_DIR']}", flush=True)
 for package in ("torch", "triton", "flydsl", "transformers"):
     print(f"{package}: {metadata.version(package)}", flush=True)
 PY

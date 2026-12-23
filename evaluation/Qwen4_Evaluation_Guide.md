@@ -223,7 +223,7 @@ FlyDSL installation changes from 0.5.5 to 0.6.0.
 | Launch mode | aiter Python/META source | Native JIT directory |
 | --- | --- | --- |
 | Native SGLang | `/opt/aiter` | `/opt/aiter/aiter/jit` by default |
-| ATOM-SGLang | `/opt/aiter_main`, or `ATOM_AITER_ROOT` | a dedicated `aiter-jit` directory under the launcher's `STACK_CACHE` |
+| ATOM-SGLang | `/opt/aiter_main`, or `ATOM_AITER_ROOT` | `<ATOM_AITER_ROOT>/aiter/jit` by default; `ATOM_AITER_JIT_DIR` overrides it |
 
 The ATOM process uses one aiter for both SGLang's common components and the ATOM
 model backend. These settings do not load two aiter versions inside one worker,
@@ -240,14 +240,29 @@ bash evaluation/launch_atom_sglang_qwen38_flash_next_fp8_mi308x_pure_tp.sh
 This launcher explicitly selects `SGLANG_PLUGINS=atom_sglang` and sets both external model and
 multimodal processor packages to `atom.plugin.sglang.models`. It places `ATOM_AITER_ROOT`
 first on `PYTHONPATH`, sets `AITER_META_DIR` to that root and `CK_DIR` to its
-`3rdparty/composable_kernel` submodule, isolates its compiler caches, and
+`3rdparty/composable_kernel` submodule, and
 checks Python 3.10, FlyDSL 0.6.0 and the selected aiter source before launching.
-The default cache name includes the checkout's Git revision and `flydsl060`,
-separating it from the previous 0.5.5 cache. Set a new `ATOM_CACHE_ROOT` after
-uncommitted kernel edits, for a source archive without Git metadata, or after
-other compiler/base changes. ATOM evaluation remains a manual check and is not
-added to native SGLang CI.
-`AITER_JIT_DIR` is an output/load directory; it may live outside the source tree.
+It also prints the selected native JIT directory.
+
+Native HIP/C++ modules such as `module_moe_asm.so` are reused from the selected
+checkout's fixed JIT directory. A FlyDSL-only upgrade does not require moving
+or rebuilding these modules when the aiter native sources, Python ABI,
+Torch/HIP stack and native build options remain the same. Keep each aiter
+checkout's native modules separate; a changed native build requires compatible
+rebuilt modules or a different `ATOM_AITER_JIT_DIR`.
+
+FlyDSL and Triton manage their own compiler cache keys. The launcher uses their
+default locations unless the caller supplies cache environment variables.
+FlyDSL normally uses `~/.flydsl/cache`; aiter's FlyDSL AOT cache defaults to its
+`aot` subdirectory. `ATOM_CACHE_ROOT` optionally relocates the compiler caches
+for an experiment, independently of `ATOM_AITER_JIT_DIR`. When clearing a
+FlyDSL cache, clear its actual configured location rather than the native
+`aiter/jit/*.so` files. An explicit `AITER_REBUILD` can still force a native build.
+
+If a previous validation used a separate native JIT directory, retain or copy
+its completed compatible `.so` files before switching directories. Do not copy
+its build locks or interrupt an active builder by replacing its output.
+ATOM evaluation remains manual and is not added to native SGLang CI.
 
 Manual validation on 2026-12-23 kept `/opt/aiter_main` at `12eb26c682ee` and
 ATOM at `5aee8b1911e7`, with installed FlyDSL 0.6.0 and the unchanged
@@ -276,7 +291,7 @@ open. Test servers were stopped after validation; the launcher remains available
 for manual performance testing.
 
 Defaults are GPUs 6,7, port 7080, TP2/EP1, context length 16384, and Qwen3 reasoning
-parsing. `ATOM_VISIBLE_DEVICES`, `ATOM_AITER_ROOT`, `PORT`, `MODEL_PATH`, `ATOM_CACHE_ROOT` and
+parsing. `ATOM_VISIBLE_DEVICES`, `ATOM_AITER_ROOT`, `ATOM_AITER_JIT_DIR`, `PORT`, `MODEL_PATH`, `ATOM_CACHE_ROOT` and
 `ATOM_LOG_FILE` provide explicit overrides. Choose a different port when comparing
 two servers, and pass the same port to the clients, for example:
 
