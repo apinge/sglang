@@ -27,6 +27,9 @@ HOST_MODELS="${HOST_MODELS:-/models}"
 CONTAINER_NAME="${CONTAINER_NAME:-rfork-fork}"
 # SGLang checkout inside the new container; defaults to the image's own install.
 REPO_DIR="${REPO_DIR:-/opt/sglang}"
+# Native aiter paths inside the container (not paths on the Docker host).
+NATIVE_AITER_ROOT="${NATIVE_AITER_ROOT:-/opt/aiter}"
+NATIVE_AITER_JIT_DIR="${NATIVE_AITER_JIT_DIR:-${NATIVE_AITER_ROOT}/aiter/jit}"
 # Packages the image lacks but the seed container has (e.g. a PyHIP source tree and
 # its dist-info dir); appended to PYTHONPATH.
 EXTRA_PYTHONPATH="${EXTRA_PYTHONPATH:-}"
@@ -43,13 +46,18 @@ SEED_PORT="${SEED_PORT:-7090}"
 HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:?set HIP_VISIBLE_DEVICES to the new instance GPUs}"
 LOG_FILE="${LOG_FILE:-${REPO_DIR}/evaluation/logs/rfork_cross_container_$(date -u +%Y%m%dT%H%M%SZ).log}"
 
-pythonpath="${REPO_DIR}/python${EXTRA_PYTHONPATH:+:${EXTRA_PYTHONPATH}}"
+pythonpath="${NATIVE_AITER_ROOT}:${REPO_DIR}/python${EXTRA_PYTHONPATH:+:${EXTRA_PYTHONPATH}}"
 docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 docker run -d --name="${CONTAINER_NAME}" \
   --privileged --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
   --network=host --ipc=host --device /dev/kfd --device /dev/dri \
   -v "${HOST_MODELS}:/models" "${docker_args[@]}" \
   -e PYTHONPATH="${pythonpath}" \
+  -e NATIVE_AITER_ROOT="${NATIVE_AITER_ROOT}" \
+  -e NATIVE_AITER_JIT_DIR="${NATIVE_AITER_JIT_DIR}" \
+  -e AITER_META_DIR="${NATIVE_AITER_ROOT}" \
+  -e AITER_JIT_DIR="${NATIVE_AITER_JIT_DIR}" \
+  -e CK_DIR="${NATIVE_AITER_ROOT}/3rdparty/composable_kernel" \
   -e MODE=rfork -e HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES}" \
   -e TP_SIZE="${TP_SIZE}" -e PORT="${PORT}" \
   -e SEED_HOST="${SEED_HOST}" -e SEED_PORT="${SEED_PORT}" \

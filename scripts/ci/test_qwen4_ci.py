@@ -13,6 +13,43 @@ import pytest
 import qwen4_ci as ci
 
 
+def test_native_launcher_uses_ci_checkout_after_environment_cleanup(
+    tmp_path, monkeypatch
+):
+    candidate = tmp_path / "candidate-aiter"
+    (candidate / "aiter").mkdir(parents=True)
+    (candidate / "csrc").mkdir()
+    (candidate / "aiter/__init__.py").write_text(
+        "raise AssertionError('source selection must not import aiter')\n"
+    )
+    cache = tmp_path / "native-jit"
+    monkeypatch.setenv("NATIVE_AITER_ROOT", str(candidate))
+    monkeypatch.setenv("NATIVE_AITER_JIT_DIR", str(cache))
+    monkeypatch.setenv("AITER_META_DIR", "/opt/aiter_main")
+    monkeypatch.setenv("AITER_JIT_DIR", "/opt/aiter_main/aiter/jit")
+    env = ci.clean_environment()
+    assert "AITER_META_DIR" not in env and "AITER_JIT_DIR" not in env
+    result = subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            'source "$1" "$2"',
+            "_",
+            str(ci.EVALUATION / "setup_native_aiter.sh"),
+            sys.executable,
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert str(candidate / "aiter/__init__.py") in result.stdout
+    assert f"JIT: {cache}" in result.stdout
+
+
 def accuracy_result(tmp_path, score=0.97, examples=200):
     path = tmp_path / "gsm8k.json"
     path.write_text(

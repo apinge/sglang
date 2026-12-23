@@ -13,6 +13,8 @@ export SGLANG_PLUGINS=none
 unset SGLANG_EXTERNAL_MODEL_PACKAGE
 unset SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE
 
+source "$(dirname -- "${BASH_SOURCE[0]}")/setup_native_aiter.sh" "${SERVER_PYTHON:-python}"
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PLE_OFFLOAD_EMBEDDING="${PLE_OFFLOAD_EMBEDDING:-0}"
 MTP="${MTP:-1}"

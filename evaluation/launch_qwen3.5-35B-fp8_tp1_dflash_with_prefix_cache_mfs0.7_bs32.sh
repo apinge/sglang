@@ -9,6 +9,8 @@ export SGLANG_PLUGINS=none
 unset SGLANG_EXTERNAL_MODEL_PACKAGE
 unset SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE
 
+source "$(dirname -- "${BASH_SOURCE[0]}")/setup_native_aiter.sh" "${SERVER_PYTHON:-python3}"
+
 export SGLANG_DISABLE_CUDNN_CHECK=1
 export SGLANG_VLM_CACHE_SIZE_MB=8192 #阿里用0
 export SGLANG_USE_AITER=1
