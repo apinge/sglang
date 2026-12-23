@@ -3,7 +3,7 @@
 # Examples (other settings stay the same):
 #   MAMBA_SSM_DTYPE=float32 bash evaluation/launch_qwen38_flash_next_fp8_mi308x_pure_tp_4_or_8_or_2.sh
 #   MAMBA_SSM_DTYPE=bfloat16 bash evaluation/launch_qwen38_flash_next_fp8_mi308x_pure_tp_4_or_8_or_2.sh
-#   ENABLE_LINEAR_REPLAYSSM=0 bash evaluation/launch_qwen38_flash_next_fp8_mi308x_pure_tp_4_or_8_or_2.sh
+#   ENABLE_LINEAR_REPLAYSSM=1 bash evaluation/launch_qwen38_flash_next_fp8_mi308x_pure_tp_4_or_8_or_2.sh
 #   MTP=0 bash evaluation/launch_qwen38_flash_next_fp8_mi308x_pure_tp_4_or_8_or_2.sh
 set -euo pipefail
 # In Docker image that ships both pure SGLang and the ATOM sglang plugin,
@@ -27,7 +27,8 @@ fi
 PLE_OFFLOAD_EMBEDDING="${PLE_OFFLOAD_EMBEDDING:-0}"
 MTP="${MTP:-1}"
 [[ "$MTP" == 0 || "$MTP" == 1 ]] || { echo "MTP must be 0 or 1" >&2; exit 2; }
-ENABLE_LINEAR_REPLAYSSM="${ENABLE_LINEAR_REPLAYSSM:-1}"
+# Manual launches default replay off; the MTP CI cases opt in explicitly.
+ENABLE_LINEAR_REPLAYSSM="${ENABLE_LINEAR_REPLAYSSM:-0}"
 [[ "$ENABLE_LINEAR_REPLAYSSM" == 0 || "$ENABLE_LINEAR_REPLAYSSM" == 1 ]] || {
   echo "ENABLE_LINEAR_REPLAYSSM must be 0 or 1" >&2; exit 2;
 }

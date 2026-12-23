@@ -1,27 +1,28 @@
 # Qwen3.8 Flash Next / Qwen4-35B-A3B: MTP ReplaySSM on MI308X
 
 Both `launch_qwen38_flash_next_fp8_mi308x_pure_tp_4_or_8_or_2.sh` and
-`launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh` default to MTP with
-compact ReplaySSM, FP32 SSM state, a 16-entry ring and
-Triton linear decode/verify/prefill. Full attention and MoE retain their AITER
-backends. Compressed QSA uses page size 64; ReplaySSM selects `extra_buffer`
-for radix checkpoints.
+`launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh` default to ordinary MTP,
+FP32 SSM state and AITER linear backends, with ReplaySSM disabled.
+Set `ENABLE_LINEAR_REPLAYSSM=1` to use compact ReplaySSM with a 16-entry ring
+and Triton linear decode/verify/prefill. Full attention and MoE retain their
+AITER backends. Compressed QSA uses page size 64; ReplaySSM selects
+`extra_buffer` for radix checkpoints.
 
 | Environment | Effective behavior |
 |---|---|
-| Defaults: `MTP=1 ENABLE_LINEAR_REPLAYSSM=1` | MTP 3/1/4 + `--enable-linear-replayssm-spec`; Triton linear backends |
-| `MTP=1 ENABLE_LINEAR_REPLAYSSM=0` | Ordinary MTP; existing AITER linear backend defaults |
+| Defaults: `MTP=1 ENABLE_LINEAR_REPLAYSSM=0` | Ordinary MTP; existing AITER linear backend defaults |
+| `MTP=1 ENABLE_LINEAR_REPLAYSSM=1` | MTP 3/1/4 + `--enable-linear-replayssm-spec`; Triton linear backends |
 | `MTP=0` | Ordinary inference without MTP or ReplaySSM spec, even if the replay switch is left at 1 |
 
 `MTP=0` does not enable the separate `--enable-linear-replayssm` decode-ring
 protocol. The two ReplaySSM protocols are not interchangeable.
 
 ```bash
-# TP2, MTP + ReplaySSM (defaults). Choose your available GPUs.
-HIP_VISIBLE_DEVICES=6,7 CUDA_VISIBLE_DEVICES=6,7 TP_SIZE=2 \
+# TP2, explicitly enable MTP + ReplaySSM. Choose your available GPUs.
+ENABLE_LINEAR_REPLAYSSM=1 HIP_VISIBLE_DEVICES=6,7 CUDA_VISIBLE_DEVICES=6,7 TP_SIZE=2 \
   bash evaluation/launch_qwen38_flash_next_fp8_mi308x_pure_tp_4_or_8_or_2.sh
 
-# Original MTP path; ReplaySSM disabled.
+# Original MTP path; ReplaySSM disabled (the default).
 ENABLE_LINEAR_REPLAYSSM=0 TP_SIZE=2 \
   bash evaluation/launch_qwen38_flash_next_fp8_mi308x_pure_tp_4_or_8_or_2.sh
 
@@ -30,12 +31,18 @@ MTP=0 TP_SIZE=2 \
   bash evaluation/launch_qwen38_flash_next_fp8_mi308x_pure_tp_4_or_8_or_2.sh
 
 # Qwen4 uses the same switches. Choose your available GPUs.
-HIP_VISIBLE_DEVICES=6,7 TP_SIZE=2 \
+ENABLE_LINEAR_REPLAYSSM=1 HIP_VISIBLE_DEVICES=6,7 TP_SIZE=2 \
   bash evaluation/launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
 
 MTP=0 HIP_VISIBLE_DEVICES=6,7 TP_SIZE=2 \
   bash evaluation/launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
 ```
+
+`scripts/ci/qwen4_ci.py` explicitly enables ReplaySSM with L=16 for
+`Qwen3.8-Flash-TP2-MTP` and `Qwen4-35B-TP2-MTP`. Its readiness check requires
+the effective spec replay flag and Triton decode/verify backends. Base,
+R-Fork and DFlash cases keep spec ReplaySSM off. The existing GSM8K accuracy
+gates still apply; the launchers' manual defaults do not control CI coverage.
 
 For TP4 set `TP_SIZE=4` and expose four GPUs. `PORT`, `MAX_RUNNING_REQUESTS`,
 `CUDA_GRAPH_MAX_BS_DECODE` and `LINEAR_REPLAYSSM_CACHE_LEN` remain adjustable.
@@ -90,7 +97,7 @@ page64, radix `extra_buffer`, graph enabled, and max-running 32:
 
 | Configuration | Basic requests | Long JSON generation | Prefix reuse |
 |---|---:|---|---|
-| Default MTP + ReplaySSM, Triton linear backends | 8/8 passed | 570 tokens, correct array of integers 1–128 | 4096 cached tokens |
+| MTP + ReplaySSM enabled, Triton linear backends | 8/8 passed | 570 tokens, correct array of integers 1–128 | 4096 cached tokens |
 | `MTP=0`, AITER linear backends | 8/8 passed | 570 tokens, correct array of integers 1–128 | 4096 cached tokens |
 
 The basic requests cover arithmetic, JSON, a 4K-token shared prefix and four
@@ -104,13 +111,13 @@ Each completed eight basic requests, a JSON array of integers 1–128, and a
 follow-up turn reusing the generated prefix. The shared input prefix hit 4096
 cached tokens; generated-prefix hits were 512 tokens with MTP and 256 without
 MTP (the correct JSON outputs had different lengths). These runs used explicit
-CLI arguments before adding the equivalent launcher defaults. Both test
+CLI arguments before adding the equivalent launcher switch. Both test
 servers were stopped afterwards; this is functional coverage, not a speed or
 full-quality comparison.
 
-After adding Qwen4 launcher defaults, argv checks passed for all 20 TP/MTP/replay
+After adding the Qwen4 launcher switch, argv checks passed for all 20 TP/MTP/replay
 combinations (Qwen4 TP1/2/4 and Qwen3.8 TP2/4), plus default/override and invalid
-input cases. Qwen4's default MTP-on and MTP-off commands resolve to the same
+input cases. Qwen4's replay-enabled MTP-on and ordinary MTP-off commands resolve to the same
 CLI options used in the serving checks above. No server was restarted for
 this launcher-only change.
 

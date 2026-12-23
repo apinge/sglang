@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Qwen4-35B-A3B PTPC FP8, MI308X TP1/TP2/TP4; conventional TP collectives, no SDMA.
 # Example: TP_SIZE=1 MTP=1 bash evaluation/launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh
-# MTP + spec ReplaySSM is on by default. Set ENABLE_LINEAR_REPLAYSSM=0 for
-# ordinary MTP, or MTP=0 for ordinary non-speculative inference.
+# MTP is on by default; spec ReplaySSM is opt-in with ENABLE_LINEAR_REPLAYSSM=1.
+# Set MTP=0 for ordinary non-speculative inference. MTP CI opts into replay.
 set -euo pipefail
 # In Docker image that ships both pure SGLang and the ATOM sglang plugin,
 # By default, during the sglang server launch, ATOM sglang plugin will be loaded automatically.
@@ -46,7 +46,7 @@ export SGLANG_QWEN4_FUSE_LAYER_HC_NORM="${SGLANG_QWEN4_FUSE_LAYER_HC_NORM:-1}"
 MODEL_PATH="${MODEL_PATH:-/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16}"
 TP_SIZE="${TP_SIZE:-2}"
 MTP="${MTP:-1}"
-ENABLE_LINEAR_REPLAYSSM="${ENABLE_LINEAR_REPLAYSSM:-1}"
+ENABLE_LINEAR_REPLAYSSM="${ENABLE_LINEAR_REPLAYSSM:-0}"
 LINEAR_REPLAYSSM_CACHE_LEN="${LINEAR_REPLAYSSM_CACHE_LEN:-16}"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
