@@ -30,10 +30,13 @@ def accuracy_result(tmp_path, score=0.97, examples=200):
     return path
 
 
+_ACCURACY_CASES = [case for case in ci.CASES if case[5] > 0]
+
+
 @pytest.mark.parametrize(
     "case,minimum_count",
-    zip(ci.CASES, (189, 189, 191, 192, 191, 189, 189, 189, 193, 192)),
-    ids=[case[0] for case in ci.CASES],
+    zip(_ACCURACY_CASES, (189, 189, 191, 192, 191, 189, 189, 189, 193, 192)),
+    ids=[case[0] for case in _ACCURACY_CASES],
 )
 def test_accuracy_gate_preserves_each_baseline_and_rejects_the_next_lower_count(
     case, minimum_count
@@ -250,7 +253,9 @@ def test_summary_uses_actual_execution_and_keeps_latest_conclusion(
     if has_report and not is_rfork and has_multimodal and not has_rocjpeg:
         assert "Missing rocJPEG activation confirmation" in row["errors"]
     rendered = (tmp_path / "qwen4-summary/summary.md").read_text()
-    assert f"Coverage: 1/{len(ci.CASES)}" in rendered
+    assert (
+        f"Coverage: 1/{len(ci.CASES) - len(ci.CUSTOMER_VAL_CASES)}" in rendered
+    )
     if is_rfork:
         assert "not applicable" in rendered
         if has_report:
@@ -633,10 +638,12 @@ def test_daily_only_cases_run_on_schedule_or_when_selected():
     ids = [case[0] for case in ci.CASES]
     daily = ci.DAILY_ONLY_CASES
     optional_397b = ci.QWEN35_397B_CASES
+    customer_val = ci.CUSTOMER_VAL_CASES
     assert daily <= set(ids)
     assert optional_397b <= set(ids)
-    default_pr = [i for i in ids if i not in (daily | optional_397b)]
-    with_397b = [i for i in ids if i not in daily]
+    assert customer_val <= set(ids)
+    default_pr = [i for i in ids if i not in (daily | optional_397b | customer_val)]
+    with_397b = [i for i in ids if i not in (daily | customer_val)]
     only_397b = [i for i in ids if i in optional_397b]
 
     # Default PR / run-qwen4-ci excludes both daily-only and optional 397B cases.
@@ -675,7 +682,7 @@ def test_daily_only_cases_run_on_schedule_or_when_selected():
         == with_397b
     )
     # Daily schedule and explicit selection still work as expected.
-    assert ci.matrix_cases(set(), "schedule") == ids
+    assert ci.matrix_cases(set(), "schedule") == [i for i in ids if i not in customer_val]
     assert ci.matrix_cases(set(daily), "pull_request") == [i for i in ids if i in daily]
     assert ci.matrix_cases(set(optional_397b), "pull_request") == only_397b
     with pytest.raises(ValueError, match="Unknown cases"):
@@ -807,4 +814,121 @@ def test_qwen4_35b_tp2_uses_qwen38_bench_and_gsm8k(
     assert launch["env"]["TP_SIZE"] == "2"
     assert launch["env"]["MTP"] == expected_mtp
 
+
+def test_customer_validation_matrix_selection():
+    cval = "Qwen3.8-Flash-TP2-MTP-CustomerVal"
+    assert cval not in ci.matrix_cases(set(), "pull_request", labels=[])
+    assert cval not in ci.matrix_cases(set(), "schedule")
+    assert cval not in ci.matrix_cases(
+        set(), "pull_request", labels=[ci.CUSTOMER_VAL_LABEL], same_repo_pr=False
+    )
+    assert cval in ci.matrix_cases(
+        set(), "pull_request", labels=[ci.CUSTOMER_VAL_LABEL], same_repo_pr=True
+    )
+    assert cval in ci.matrix_cases(
+        set(), "workflow_dispatch", include_customer_validation=True
+    )
+    assert ci.matrix_cases({cval}, "workflow_dispatch") == [cval]
+
+
+def test_parse_concurrencies():
+    assert ci.parse_concurrencies("") == [14]
+    assert ci.parse_concurrencies("12") == [12]
+    assert ci.parse_concurrencies("18, 16, 14, 12, 8, 1") == [18, 16, 14, 12, 8, 1]
+    with pytest.raises(ValueError, match="Invalid concurrency"):
+        ci.parse_concurrencies("12,0")
+    with pytest.raises(ValueError, match="Invalid concurrency"):
+        ci.parse_concurrencies("abc")
+
+
+def test_validate_customer_val_result_and_summary(tmp_path):
+    result_path = tmp_path / "perf.json"
+    ci.write_json(
+        result_path,
+        {
+            "max_concurrency": 12,
+            "completed": 256,
+            "err_req_rate": 0.0,
+            "mean_ttft_ms": 480.5,
+            "mean_tpot_ms": 8.25,
+            "mean_e2el_ms": 3360.0,
+            "request_throughput": 3.5,
+        },
+    )
+    pt = ci.validate_customer_val_result(result_path, concurrency=12, tp=2)
+    assert pt["mean_ttft_ms"] == 480.5
+    assert pt["mean_tpot_ms"] == 8.25
+    assert pt["qps_per_gpu"] == pytest.approx(1.75)
+
+    ci.write_json(
+        result_path,
+        {
+            "max_concurrency": 12,
+            "completed": 256,
+            "err_req_rate": 0.05,
+            "mean_ttft_ms": 480.5,
+            "mean_tpot_ms": 8.25,
+            "mean_e2el_ms": 3360.0,
+            "request_throughput": 3.5,
+        },
+    )
+    with pytest.raises(ValueError, match="err_req_rate"):
+        ci.validate_customer_val_result(result_path, concurrency=12, tp=2)
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    rows = [
+        {
+            "case": "Qwen3.8-Flash-TP2-MTP-CustomerVal",
+            "baseline": 0.0,
+            "status": "passed",
+            "errors": [],
+            "customer_validation": [pt],
+        }
+    ]
+    rc = ci.summary(
+        out_dir,
+        rows,
+        argparse.Namespace(smoke=False, pressure=False),
+        [],
+    )
+    assert rc == 0
+    md = (out_dir / "summary.md").read_text()
+    assert "## Qwen4 customer validation — Passed" in md
+    assert "## Qwen4 evaluation" not in md
+    assert "| Qwen3.8-Flash-TP2-MTP-CustomerVal | passed | 12 | 480.500 | 8.250 | 3360.000 | 3.5000 | 1.7500 |" in md
+
+    both_dir = tmp_path / "both"
+    both_dir.mkdir()
+    both_rows = [
+        {
+            "case": "Qwen3.8-Flash-TP2-MTP",
+            "baseline": 0.985,
+            "status": "passed",
+            "errors": [],
+            "accuracy": {"score": 0.99},
+            "performance": {
+                "output_throughput": 210.0,
+                "request_throughput": 0.6,
+                "mean_ttft_ms": 530.0,
+                "mean_tpot_ms": 3.2,
+                "accept_length": 3.5,
+            },
+            "multimodal": {"status": "passed"},
+        },
+        rows[0],
+    ]
+    assert (
+        ci.summary(
+            both_dir,
+            both_rows,
+            argparse.Namespace(smoke=False, pressure=False),
+            [],
+        )
+        == 0
+    )
+    both_md = (both_dir / "summary.md").read_text()
+    assert "## Qwen4 evaluation — Passed" in both_md
+    assert "## Qwen4 customer validation — Passed" in both_md
+    assert "\n\n---\n\n## Qwen4 customer validation" in both_md
 
