@@ -28,18 +28,6 @@ on:
         description: 'Include optional Qwen3.5-397B TP8 Base and DFlash cases'
         type: boolean
         default: false
-      include_customer_validation:
-        description: 'Include optional Qwen3.8-Flash-TP2-MTP-CustomerVal case'
-        type: boolean
-        default: false
-      customer_val_concurrencies:
-        description: 'Comma-separated MAX_CONCURRENCY values (e.g. 14, 12, or 18,16,14,12,8,1)'
-        type: string
-        default: '14'
-      customer_val_ref:
-        description: 'apinge/customer-validation ref; empty uses main'
-        type: string
-        default: ''
   workflow_call:
     inputs:
       harness_sha:
@@ -86,6 +74,10 @@ concurrency:
 jobs:
   validate:
     name: Qwen4 CPU validation
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.action != 'labeled' ||
+      github.event.label.name != 'run-customer-validation'
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.sources.outputs.matrix }}
@@ -94,13 +86,11 @@ jobs:
       sglang_sha: ${{ steps.sources.outputs.sglang_sha }}
       aiter_sha: ${{ steps.sources.outputs.aiter_sha }}
       pyhip_sha: ${{ steps.sources.outputs.pyhip_sha }}
-      customer_val_sha: ${{ steps.sources.outputs.customer_val_sha }}
     env:
       SGLANG_REPOSITORY: ${{ !inputs.sglang_ref && github.repository == 'apinge/sglang' && github.event.pull_request.head.repo.full_name || 'apinge/sglang' }}
       SGLANG_REF: ${{ inputs.sglang_ref || (github.repository == 'apinge/sglang' && (github.event.pull_request.head.sha || github.sha)) || 'qwen4_v0.5.21' }}
       AITER_REF: ${{ inputs.aiter_ref || (github.repository == 'apinge/aiter' && (github.event.pull_request.head.sha || github.sha)) || 'qwen38-flash-next-dev' }}
       PYHIP_REF: ${{ inputs.pyhip_ref || (github.repository == 'tingqli/pyhip' && (github.event.pull_request.head.sha || github.sha)) || 'dev' }}
-      CUSTOMER_VAL_REF: ${{ inputs.customer_val_ref || 'main' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -135,30 +125,13 @@ jobs:
           ref: ${{ env.PYHIP_REF }}
           path: pyhip-source
           persist-credentials: false
-      - name: Checkout customer-validation to freeze its revision
-        if: >-
-          (github.event_name == 'workflow_dispatch' &&
-           (inputs.include_customer_validation || contains(inputs.case, 'CustomerVal'))) ||
-          (github.event_name == 'pull_request' &&
-           !github.event.pull_request.draft &&
-           github.event.pull_request.head.repo.full_name == github.repository &&
-           contains(github.event.pull_request.labels.*.name, 'run-customer-validation'))
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: apinge/customer-validation
-          ref: ${{ env.CUSTOMER_VAL_REF }}
-          token: ${{ secrets.CUSTOMER_VALIDATION_TOKEN }}
-          path: customer-validation-source
-          persist-credentials: false
       - name: Select cases and preserve source revisions for retries
         id: sources
         env:
           SELECTED_CASES: ${{ inputs.case }}
           INCLUDE_QWEN35_397B: ${{ inputs.include_qwen35_397b }}
-          INCLUDE_CUSTOMER_VAL: ${{ inputs.include_customer_validation }}
           PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           SAME_REPO_PR: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-          PR_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
         run: |
           python3 - <<'PY'
           import json
@@ -174,21 +147,15 @@ jobs:
           raw_labels = os.environ.get("PR_LABELS", "").strip()
           labels = json.loads(raw_labels) if raw_labels and raw_labels != "null" else []
           include_397b = os.environ.get("INCLUDE_QWEN35_397B", "").lower() == "true"
-          pr_draft = os.environ.get("PR_DRAFT", "").lower() == "true"
-          include_cval = os.environ.get("INCLUDE_CUSTOMER_VAL", "").lower() == "true"
           same_repo_pr = os.environ.get("SAME_REPO_PR", "true").lower() == "true"
-          if pr_draft:
-              labels = [l for l in labels if l != "run-customer-validation"]
           try:
               # Daily-only cases (e.g. R-Fork) run on the schedule or when selected explicitly.
               # Qwen3.5-397B cases are optional and opt-in via the `run-qwen3.5-397b-ci` label.
-              # Customer validation is opt-in via `run-customer-validation` on ready same-repo PRs or workflow_dispatch.
               cases = matrix_cases(
                   selected,
                   os.environ["GITHUB_EVENT_NAME"],
                   labels,
                   include_qwen35_397b=include_397b,
-                  include_customer_validation=include_cval,
                   same_repo_pr=same_repo_pr,
               )
           except ValueError as exc:
@@ -197,12 +164,6 @@ jobs:
               name: subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True).strip()
               for name, path in (("harness_sha", "."), ("sglang_sha", "candidate"), ("aiter_sha", "aiter-source"), ("pyhip_sha", "pyhip-source"))
           }
-          if Path("customer-validation-source/.git").exists():
-              revisions["customer_val_sha"] = subprocess.check_output(
-                  ["git", "-C", "customer-validation-source", "rev-parse", "HEAD"], text=True
-              ).strip()
-          else:
-              revisions["customer_val_sha"] = ""
           outputs = {
               **revisions,
               "sglang_repository": os.environ["SGLANG_REPOSITORY"],
@@ -225,7 +186,7 @@ jobs:
         contains(github.event.pull_request.labels.*.name, 'run-qwen4-ci') ||
         contains(github.event.pull_request.labels.*.name, 'run-qwen3.5-397b-ci')))
     runs-on: ${{ fromJSON(vars.QWEN4_RUNNER_LABELS || '["self-hosted"]') }}
-    timeout-minutes: 120
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -248,22 +209,6 @@ jobs:
           repository: ${{ needs.validate.outputs.sglang_repository }}
           ref: ${{ needs.validate.outputs.sglang_sha }}
           path: candidate
-          persist-credentials: false
-      - name: Checkout customer-validation suite
-        if: >-
-          contains(matrix.case, 'CustomerVal') &&
-          needs.validate.outputs.customer_val_sha != '' &&
-          (github.event_name == 'workflow_dispatch' ||
-           (github.event_name == 'pull_request' &&
-            !github.event.pull_request.draft &&
-            github.event.pull_request.head.repo.full_name == github.repository &&
-            contains(github.event.pull_request.labels.*.name, 'run-customer-validation')))
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: apinge/customer-validation
-          ref: ${{ needs.validate.outputs.customer_val_sha }}
-          token: ${{ secrets.CUSTOMER_VALIDATION_TOKEN }}
-          path: customer-validation
           persist-credentials: false
       - name: Set temporary paths
         run: |
@@ -295,7 +240,6 @@ jobs:
         env:
           CASE_ID: ${{ matrix.case }}
           SMOKE: ${{ inputs.smoke }}
-          CUSTOMER_VAL_CONCURRENCIES: ${{ inputs.customer_val_concurrencies }}
           DAILY_PRESSURE: ${{ github.event_name == 'schedule' && github.event.schedule == '0 20 * * *' }}
         run: |
           trap 'docker stop -t 5 "$CONTAINER" >/dev/null 2>&1 || true' INT TERM
@@ -303,18 +247,11 @@ jobs:
           args=(--output /results/evaluation --case "$CASE_ID")
           if [ "$SMOKE" = true ]; then args+=(--smoke); fi
           if [ "$DAILY_PRESSURE" = true ]; then args+=(--pressure); fi
-          if [ -n "$CUSTOMER_VAL_CONCURRENCIES" ]; then
-            args+=(--customer-val-concurrencies "$CUSTOMER_VAL_CONCURRENCIES")
-          fi
-          docker_mounts=(-v "$MODELS_ROOT:/models:ro" -v "$RESULTS:/results" -v /tmp/qwen4-mi308x.lock:/tmp/qwen4-mi308x.lock)
-          if [ -d "$PWD/customer-validation" ]; then
-            rm -rf -- "$PWD/customer-validation/.git"
-            docker_mounts+=(-v "$PWD/customer-validation:/ci/customer-validation-src:ro")
-          fi
           docker run --pull=never -d --name "$CONTAINER" --device /dev/kfd --device /dev/dri \
             --ipc=host --network=host --group-add video --ulimit nofile=65536:65536 --security-opt seccomp=unconfined \
-            "${docker_mounts[@]}" \
-            "$IMAGE" sleep 7200
+            -v "$MODELS_ROOT:/models:ro" -v "$RESULTS:/results" \
+            -v /tmp/qwen4-mi308x.lock:/tmp/qwen4-mi308x.lock \
+            "$IMAGE" sleep 3600
           docker exec "$CONTAINER" python3 scripts/ci/qwen4_ci.py "${args[@]}" &
           wait "$!"
       - name: Preserve provenance and clean up
@@ -327,7 +264,6 @@ jobs:
           fi
           docker image rm "$IMAGE" 2>/dev/null || true
           if [ -n "${DOCKER_CONFIG:-}" ]; then rm -rf -- "$DOCKER_CONFIG"; fi
-          rm -rf -- "$PWD/customer-validation"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -345,7 +281,10 @@ jobs:
     needs: [validate, gpu]
     if: >-
       always() &&
-      (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+      (github.event_name != 'pull_request' ||
+       (!github.event.pull_request.draft &&
+        (github.event.action != 'labeled' ||
+         github.event.label.name != 'run-customer-validation')))
     runs-on: ubuntu-latest
     permissions:
       actions: read

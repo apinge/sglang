@@ -817,16 +817,14 @@ def test_qwen4_35b_tp2_uses_qwen38_bench_and_gsm8k(
 
 def test_customer_validation_matrix_selection():
     cval = "Qwen3.8-Flash-TP2-MTP-CustomerVal"
+    # Normal Qwen4 CI never auto-selects CustomerVal (owned by qwen4-customer-validation.yml).
     assert cval not in ci.matrix_cases(set(), "pull_request", labels=[])
     assert cval not in ci.matrix_cases(set(), "schedule")
     assert cval not in ci.matrix_cases(
         set(), "pull_request", labels=[ci.CUSTOMER_VAL_LABEL], same_repo_pr=False
     )
-    assert cval in ci.matrix_cases(
+    assert cval not in ci.matrix_cases(
         set(), "pull_request", labels=[ci.CUSTOMER_VAL_LABEL], same_repo_pr=True
-    )
-    assert cval in ci.matrix_cases(
-        set(), "workflow_dispatch", include_customer_validation=True
     )
     assert ci.matrix_cases({cval}, "workflow_dispatch") == [cval]
 
@@ -931,4 +929,45 @@ def test_validate_customer_val_result_and_summary(tmp_path):
     assert "## Qwen4 evaluation — Passed" in both_md
     assert "## Qwen4 customer validation — Passed" in both_md
     assert "\n\n---\n\n## Qwen4 customer validation" in both_md
+
+
+def test_summarize_customer_val_multi_concurrency(tmp_path, monkeypatch):
+    case_name = "Qwen3.8-Flash-TP2-MTP-CustomerVal"
+    out_dir = tmp_path / "evaluation"
+    for conc, req_tp, ttft, tpot, e2e in (
+        (14, 3.8, 510.0, 9.1, 3695.0),
+        (12, 3.5, 480.5, 8.25, 3360.0),
+    ):
+        pdir = out_dir / case_name / f"c{conc}"
+        pdir.mkdir(parents=True)
+        ci.write_json(
+            pdir / f"sglang-c{conc}.json",
+            {
+                "max_concurrency": conc,
+                "completed": 256,
+                "err_req_rate": 0.0,
+                "mean_ttft_ms": ttft,
+                "mean_tpot_ms": tpot,
+                "mean_e2el_ms": e2e,
+                "request_throughput": req_tp,
+            },
+        )
+    step_summary = tmp_path / "step_summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(step_summary))
+    args = argparse.Namespace(
+        output=str(out_dir),
+        case=case_name,
+        customer_val_concurrencies="14,12",
+        smoke=False,
+        pressure=False,
+    )
+    assert ci.summarize_customer_val(args) == 0
+    csv_lines = (out_dir / case_name / "customer_validation.csv").read_text().splitlines()
+    assert csv_lines[0] == "Concurrency (num-workers=1),TP,MTP,TTFT(ms),TPOT(ms),E2E(ms),QPS,QPS/GPU"
+    assert csv_lines[1].startswith("14,2,on,510.000,9.100,3695.000,3.800000,1.900000")
+    assert csv_lines[2].startswith("12,2,on,480.500,8.250,3360.000,3.500000,1.750000")
+    md = step_summary.read_text()
+    assert "## Qwen4 customer validation — Passed" in md
+    assert "| Qwen3.8-Flash-TP2-MTP-CustomerVal | passed | 14 | 510.000 | 9.100 | 3695.000 | 3.8000 | 1.9000 |" in md
+    assert "| Qwen3.8-Flash-TP2-MTP-CustomerVal | passed | 12 | 480.500 | 8.250 | 3360.000 | 3.5000 | 1.7500 |" in md
 

@@ -175,7 +175,6 @@ def matrix_cases(
     labels=(),
     *,
     include_qwen35_397b=False,
-    include_customer_validation=False,
     same_repo_pr=True,
 ):
     """Case IDs for the Actions matrix, in CASES order."""
@@ -190,9 +189,6 @@ def matrix_cases(
 
     label_set = set(labels)
     run_397b = include_qwen35_397b or (QWEN35_397B_LABEL in label_set)
-    run_cval = include_customer_validation or (
-        same_repo_pr and CUSTOMER_VAL_LABEL in label_set
-    )
     # A fork PR carrying only `run-qwen3.5-397b-ci` (without `run-qwen4-ci`)
     # runs just the optional 397B cases rather than pulling in the whole suite.
     if (
@@ -203,11 +199,9 @@ def matrix_cases(
     ):
         return [name for name in ids if name in QWEN35_397B_CASES]
 
-    excluded = set(DAILY_ONLY_CASES)
+    excluded = set(DAILY_ONLY_CASES) | set(CUSTOMER_VAL_CASES)
     if not run_397b:
         excluded |= QWEN35_397B_CASES
-    if not run_cval:
-        excluded |= CUSTOMER_VAL_CASES
     return [name for name in ids if name not in excluded]
 
 
@@ -1638,10 +1632,90 @@ def install():
     )
 
 
+def summarize_customer_val(args):
+    """Validate per-concurrency JSONs from the 2-container run and emit CSV + summary."""
+    case_name = args.case.strip() or "Qwen3.8-Flash-TP2-MTP-CustomerVal"
+    definition = next((c for c in CASES if c[0] == case_name), None)
+    if definition is None:
+        raise ValueError(f"Unknown case: {case_name}")
+    tp = definition[2]
+    concurrencies = parse_concurrencies(args.customer_val_concurrencies)
+    output = Path(args.output).resolve()
+    case_dir = output / case_name
+    row = {"case": case_name, "baseline": 0.0, "status": "passed", "errors": []}
+    points = []
+    for conc in concurrencies:
+        point_dir = case_dir / f"c{conc}"
+        log_path = point_dir / "customer_validation.log"
+        log_text = log_path.read_text(errors="replace") if log_path.is_file() else ""
+        try:
+            jsons = sorted(
+                (p for p in point_dir.glob("*.json") if p.name not in ("launch.json", "server-info.json")),
+                key=lambda p: p.stat().st_mtime,
+            )
+            if not jsons:
+                raise ValueError(f"Missing customer validation JSON in {point_dir}")
+            pt = validate_customer_val_result(jsons[-1], conc, tp, smoke=args.smoke)
+            points.append(pt)
+        except Exception as exc:
+            row["status"] = "failed"
+            row["errors"].append(f"C={conc}: {exc}")
+    row["customer_validation"] = points
+    if points:
+        last = points[-1]
+        row["performance"] = {
+            "completed": last["completed"],
+            "mean_ttft_ms": last["mean_ttft_ms"],
+            "mean_tpot_ms": last["mean_tpot_ms"],
+            "mean_e2el_ms": last["mean_e2el_ms"],
+            "request_throughput": last["request_throughput"],
+            "qps_per_gpu": last["qps_per_gpu"],
+        }
+        csv_path = case_dir / "customer_validation.csv"
+        with csv_path.open("w", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(
+                [
+                    "Concurrency (num-workers=1)",
+                    "TP",
+                    "MTP",
+                    "TTFT(ms)",
+                    "TPOT(ms)",
+                    "E2E(ms)",
+                    "QPS",
+                    "QPS/GPU",
+                ]
+            )
+            for p in points:
+                writer.writerow(
+                    [
+                        p["concurrency"],
+                        p["tp"],
+                        p["mtp"],
+                        f"{p['mean_ttft_ms']:.3f}",
+                        f"{p['mean_tpot_ms']:.3f}",
+                        f"{p['mean_e2el_ms']:.3f}",
+                        f"{p['request_throughput']:.6f}",
+                        f"{p['qps_per_gpu']:.6f}",
+                    ]
+                )
+    rc = summary(output, [row], args, [])
+    md_text = (output / "summary.md").read_text()
+    print(md_text, flush=True)
+    step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if step_summary:
+        with Path(step_summary).open("a") as stream:
+            stream.write(md_text)
+    return rc
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "command", nargs="?", choices=("run", "install", "summarize"), default="run"
+        "command",
+        nargs="?",
+        choices=("run", "install", "summarize", "customer-val-summarize"),
+        default="run",
     )
     parser.add_argument("--output", default="qwen4-results")
     parser.add_argument(
@@ -1680,6 +1754,8 @@ def main():
     try:
         if args.command == "summarize":
             return summarize_ci()
+        if args.command == "customer-val-summarize":
+            return summarize_customer_val(args)
         devices = args.gpus.split(",")
         if any(not device.isdigit() for device in devices) or len(set(devices)) != len(
             devices
