@@ -1,6 +1,8 @@
 name: Qwen4 Customer Validation
 
 on:
+  push:
+    branches: [test/customer-validation-ci]
   pull_request_target:
     branches: [qwen4_v0.5.21]
     types: [labeled]
@@ -46,6 +48,7 @@ jobs:
   validate:
     name: Customer Validation CPU Check
     if: >-
+      github.event_name == 'push' ||
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request_target' &&
        !github.event.pull_request.draft &&
@@ -60,7 +63,7 @@ jobs:
       concurrencies: ${{ steps.sources.outputs.concurrencies }}
     env:
       SGLANG_REPOSITORY: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name || 'apinge/sglang' }}
-      SGLANG_REF: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || inputs.sglang_ref || 'qwen4_v0.5.21' }}
+      SGLANG_REF: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || inputs.sglang_ref || github.sha }}
       AITER_REF: ${{ inputs.aiter_ref || 'qwen38-flash-next-dev' }}
       PYHIP_REF: ${{ inputs.pyhip_ref || 'dev' }}
     steps:
@@ -68,7 +71,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: apinge/sglang
-          ref: qwen4_v0.5.21
+          ref: ${{ github.event_name == 'push' && github.sha || 'qwen4_v0.5.21' }}
           persist-credentials: false
       - name: Validate CI driver unit tests
         run: |
