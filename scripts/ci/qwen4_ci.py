@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+import csv
 import fcntl
 import hashlib
 import json
@@ -22,6 +23,16 @@ ROOT = Path(__file__).resolve().parents[2]
 EVALUATION = ROOT / "evaluation"
 CLIENT_SHA = "e41e8cf0a07b9e2759806ce9f6a060ef50abe656"
 PRESSURE_BENCHMARK = "benchmark_example-20261013-363695ea/concurrency"
+CUSTOMER_VAL_LABEL = "run-customer-validation"
+CUSTOMER_VAL_CASES = {"Qwen3.8-Flash-TP2-MTP-CustomerVal"}
+DEFAULT_CUSTOMER_VAL_CONCURRENCIES = (14,)
+CUSTOMER_VAL_ENTRY = (
+    "benchmark_example-20261013-363695ea/run_benchmark_example_perf_qwen38.sh"
+)
+CUSTOMER_VAL_REQUEST_RATE = (
+    "benchmark_example-20261013-363695ea/"
+    "benchmark_example-20261013-363695ea/request_rate"
+)
 GSM8K_MAX_RELATIVE_DROP = 0.03
 # R-Fork transfer groups listen on the seed; keep them outside the default
 # ip_local_port_range (32768-60999) so an ephemeral socket cannot take one.
@@ -65,6 +76,14 @@ CASES = [
         "mtp",
         "launch_qwen38_flash_next_fp8_mi308x_pure_tp_4_or_8_or_2.sh",
         0.985,
+    ),
+    (
+        "Qwen3.8-Flash-TP2-MTP-CustomerVal",
+        "Qwen3.8-Flash-Next-PTPC-FP8-PLE-BF16",
+        2,
+        "customer_val",
+        "launch_qwen38_flash_next_fp8_mi308x_pure_tp_4_or_8_or_2.sh",
+        0.0,
     ),
     (
         "Qwen3.8-Flash-TP2-RFork",
@@ -129,7 +148,25 @@ QWEN35_397B_CASES = {
     "Qwen3.5-397B-TP8-DFlash",
 }
 # R-Fork validates startup and transferred weights; serving cases also test images.
-MULTIMODAL_CASES = {case[0] for case in CASES if case[3] != "rfork"}
+MULTIMODAL_CASES = {
+    case[0] for case in CASES if case[3] not in ("rfork", "customer_val")
+}
+
+
+def parse_concurrencies(raw):
+    if not raw or not raw.strip():
+        return list(DEFAULT_CUSTOMER_VAL_CONCURRENCIES)
+    values = []
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if not token.isdigit() or int(token) <= 0:
+            raise ValueError(f"Invalid concurrency value: {token!r}")
+        values.append(int(token))
+    if not values:
+        return list(DEFAULT_CUSTOMER_VAL_CONCURRENCIES)
+    return values
 
 
 def matrix_cases(
@@ -148,7 +185,7 @@ def matrix_cases(
     if selected:
         return [name for name in ids if name in selected]
     if event_name == "schedule":
-        return list(ids)
+        return [name for name in ids if name not in CUSTOMER_VAL_CASES]
 
     label_set = set(labels)
     run_397b = include_qwen35_397b or (QWEN35_397B_LABEL in label_set)
@@ -162,7 +199,7 @@ def matrix_cases(
     ):
         return [name for name in ids if name in QWEN35_397B_CASES]
 
-    excluded = set(DAILY_ONLY_CASES)
+    excluded = set(DAILY_ONLY_CASES) | set(CUSTOMER_VAL_CASES)
     if not run_397b:
         excluded |= QWEN35_397B_CASES
     return [name for name in ids if name not in excluded]
@@ -736,10 +773,234 @@ def run_rfork_case(case, args, directory, row):
         check_server_log(directory / "server.log")
 
 
+def validate_customer_val_result(result_path, concurrency, tp, smoke=False):
+    data = json.loads(Path(result_path).read_text())
+    recorded_conc = int(data.get("max_concurrency", -1))
+    completed = int(data.get("completed", 0))
+    err_rate = float(data.get("err_req_rate", 0.0))
+    expected_completed = 2 if smoke else 256
+    if recorded_conc != concurrency:
+        raise ValueError(
+            f"Customer validation max_concurrency mismatch: expected {concurrency}, got {recorded_conc}"
+        )
+    if (smoke and completed <= 0) or (not smoke and completed != expected_completed):
+        raise ValueError(
+            f"Customer validation completed mismatch at C={concurrency}: expected {expected_completed}, got {completed}"
+        )
+    if err_rate != 0.0:
+        raise ValueError(
+            f"Customer validation had non-zero err_req_rate={err_rate} at C={concurrency}"
+        )
+    req_tp = float(data["request_throughput"])
+    mean_ttft = float(data["mean_ttft_ms"])
+    mean_tpot = float(data["mean_tpot_ms"])
+    mean_e2el = float(data["mean_e2el_ms"])
+    for key, val in (
+        ("request_throughput", req_tp),
+        ("mean_ttft_ms", mean_ttft),
+        ("mean_tpot_ms", mean_tpot),
+        ("mean_e2el_ms", mean_e2el),
+    ):
+        if not math.isfinite(val) or val <= 0:
+            raise ValueError(f"Invalid {key}={val} at C={concurrency}")
+    return {
+        "concurrency": concurrency,
+        "tp": tp,
+        "mtp": "on",
+        "completed": completed,
+        "err_req_rate": err_rate,
+        "mean_ttft_ms": mean_ttft,
+        "mean_tpot_ms": mean_tpot,
+        "mean_e2el_ms": mean_e2el,
+        "request_throughput": req_tp,
+        "qps_per_gpu": req_tp / tp,
+    }
+
+
+def _find_customer_val_json(log_text, perf_dir, before_files):
+    matches = re.findall(r"Results saved to\s+(\S+\.json)", log_text)
+    for match in reversed(matches):
+        candidate = Path(match)
+        if not candidate.is_absolute():
+            candidate = Path(perf_dir).parent.parent / candidate
+        if candidate.is_file():
+            return candidate
+    after_files = sorted(
+        (p for p in Path(perf_dir).glob("*.json") if p.name not in before_files),
+        key=lambda p: p.stat().st_mtime,
+    )
+    if after_files:
+        return after_files[-1]
+    raise ValueError(f"Customer validation JSON result not found in {perf_dir}")
+
+
+def run_customer_val_case(case, args, directory, row):
+    name, model, tp, _mode, script, _baseline = case
+    model_path = Path(args.models_root).resolve() / model
+    if not (model_path / "config.json").is_file():
+        raise ValueError(f"Missing model: {model_path}")
+    devices = args.gpus.split(",")
+    if len(devices) < tp:
+        raise ValueError(f"{name} requires {tp} GPUs; --gpus supplies {len(devices)}")
+    concurrencies = parse_concurrencies(
+        getattr(args, "customer_val_concurrencies", "")
+    )
+    cval_root = Path(getattr(args, "customer_val_root", "/ci/customer-validation"))
+    cval_src = Path(
+        getattr(args, "customer_val_src", "/ci/customer-validation-src")
+    )
+    if cval_src.is_dir():
+        if cval_root.exists():
+            shutil.rmtree(cval_root)
+        shutil.copytree(
+            cval_src,
+            cval_root,
+            ignore=shutil.ignore_patterns(".git", "__pycache__", "results", "*.log"),
+        )
+    entry_script = cval_root / CUSTOMER_VAL_ENTRY
+    req_rate_dir = cval_root / CUSTOMER_VAL_REQUEST_RATE
+    if not entry_script.is_file() or not req_rate_dir.is_dir():
+        raise ValueError(
+            f"Missing customer-validation suite under {cval_root} "
+            f"(expected {CUSTOMER_VAL_ENTRY})"
+        )
+    perf_dir = req_rate_dir / "results" / "perf"
+    perf_dir.mkdir(parents=True, exist_ok=True)
+    selected_gpus = select_gpus(clean_environment(), devices, tp)
+    points = []
+    for conc in concurrencies:
+        point_dir = directory / f"c{conc}"
+        point_dir.mkdir()
+        served_name = f"qwen4-{os.getpid()}-{name}-c{conc}"
+        server_env = clean_environment(
+            SERVER_PYTHON=sys.executable,
+            HOST="127.0.0.1",
+            PORT=str(args.port),
+            MODEL_PATH=str(model_path),
+            SERVED_MODEL_NAME=served_name,
+            GPU_ARCHS="gfx942",
+            TP_SIZE=str(tp),
+            MTP="1",
+            PLE_OFFLOAD_EMBEDDING="0",
+            LOG_FILE=os.devnull,
+            HIP_VISIBLE_DEVICES=",".join(selected_gpus),
+            SGLANG_ROCM_GPU_JPEG_DECODE="1",
+            LIBVA_DRIVERS_PATH=os.environ.get("LIBVA_DRIVERS_PATH")
+            or f"{os.environ.get('ROCM_PATH') or '/opt/rocm'}/lib/rocm_sysdeps/lib",
+            LIBVA_DRIVER_NAME=os.environ.get("LIBVA_DRIVER_NAME") or "radeonsi",
+        )
+        with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", args.port))
+        write_json(point_dir / "launch.json", {"script": script, "env": server_env})
+        with managed_process(
+            ["bash", str(EVALUATION / script)],
+            point_dir / "server.log",
+            server_env,
+            point_dir,
+        ) as server:
+            print(
+                f"{name} [C={conc}]: waiting for readiness; log: {point_dir / 'server.log'}",
+                flush=True,
+            )
+            info = wait_ready(
+                server,
+                f"http://127.0.0.1:{args.port}",
+                (name, model, tp, "mtp", script, 0.0),
+                model_path,
+                served_name,
+                args.server_timeout,
+            )
+            write_json(point_dir / "server-info.json", info)
+            if info.get("disable_radix_cache") is not False:
+                raise ValueError(
+                    f"{name} [C={conc}] requires Radix Cache enabled "
+                    f"(disable_radix_cache={info.get('disable_radix_cache')!r})"
+                )
+            before_files = {p.name for p in perf_dir.glob("*.json")}
+            client_env = clean_environment(
+                REQUEST_RATE_DIR=str(req_rate_dir),
+                LLM_API_MODEL=served_name,
+                LLM_LOCAL_TOKENIZER_PATH=str(model_path),
+                PORT=str(args.port),
+                MAX_CONCURRENCY=str(conc),
+            )
+            log_path = point_dir / "customer_validation.log"
+            with managed_process(
+                ["bash", str(entry_script)],
+                log_path,
+                client_env,
+                cval_root,
+            ) as client:
+                deadline = time.monotonic() + 3600
+                while client.poll() is None:
+                    if server.poll() is not None:
+                        raise RuntimeError(
+                            f"Server exited with code {server.returncode} during C={conc}"
+                        )
+                    if time.monotonic() > deadline:
+                        raise RuntimeError(
+                            f"Customer validation timed out at C={conc}"
+                        )
+                    time.sleep(1)
+                if client.returncode != 0:
+                    raise RuntimeError(
+                        f"Customer validation client exited {client.returncode} at C={conc}"
+                    )
+            log_text = log_path.read_text(errors="replace")
+            result_json = _find_customer_val_json(log_text, perf_dir, before_files)
+            shutil.copy2(result_json, point_dir / result_json.name)
+            point = validate_customer_val_result(
+                result_json, conc, tp, smoke=args.smoke
+            )
+            points.append(point)
+    row["customer_validation"] = points
+    if points:
+        last = points[-1]
+        row["performance"] = {
+            "completed": last["completed"],
+            "mean_ttft_ms": last["mean_ttft_ms"],
+            "mean_tpot_ms": last["mean_tpot_ms"],
+            "mean_e2el_ms": last["mean_e2el_ms"],
+            "request_throughput": last["request_throughput"],
+            "qps_per_gpu": last["qps_per_gpu"],
+        }
+    csv_path = directory / "customer_validation.csv"
+    with csv_path.open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(
+            [
+                "Concurrency (num-workers=1)",
+                "TP",
+                "MTP",
+                "TTFT(ms)",
+                "TPOT(ms)",
+                "E2E(ms)",
+                "QPS",
+                "QPS/GPU",
+            ]
+        )
+        for p in points:
+            writer.writerow(
+                [
+                    p["concurrency"],
+                    p["tp"],
+                    p["mtp"],
+                    f"{p['mean_ttft_ms']:.3f}",
+                    f"{p['mean_tpot_ms']:.3f}",
+                    f"{p['mean_e2el_ms']:.3f}",
+                    f"{p['request_throughput']:.6f}",
+                    f"{p['qps_per_gpu']:.6f}",
+                ]
+            )
+
+
 def run_case(case, args, directory, row):
     name, model, tp, mode, script, baseline = case
     if mode == "rfork":
         return run_rfork_case(case, args, directory, row)
+    if mode == "customer_val":
+        return run_customer_val_case(case, args, directory, row)
     model_path = Path(args.models_root).resolve() / model
     if not (model_path / "config.json").is_file():
         raise ValueError(f"Missing model: {model_path}")
@@ -929,63 +1190,98 @@ def multimodal_status(row):
 def summary(output, rows, args, errors):
     pressure_only = getattr(args, "pressure", False)
     failed = bool(errors or any(row["status"] != "passed" for row in rows))
-    title = "Qwen4 daily pressure" if pressure_only else "Qwen4 evaluation"
-    text = f"## {title} — {'Failed' if failed else 'Passed'}\n\n"
-    text += f"Cases passed: **{sum(row['status'] == 'passed' for row in rows)}/{len(rows)}**. "
-    text += f"Coverage: {len(rows)}/{len(CASES)} selected cases. "
-    text += (
-        "Multimodal: serving cases require assistant text, rocJPEG activation and "
-        "successful request-batch decoding; R-Fork checks startup and transferred weights.\n\n"
-    )
-    if pressure_only:
-        text += "Pressure: serving cases require request completion, a multimodal response, and final server-log checks.\n\n"
-        if args.smoke:
-            text += "Smoke is diagnostic: one two-request pressure round.\n\n"
-        text += "| Case | Status | Multimodal |\n|---|---|---|\n"
-        for row in rows:
-            status = "passed" if row["status"] == "passed" else "failed"
-            mm_status = multimodal_status(row)
-            text += f"| {row['case']} | {status} | {mm_status} |\n"
-    else:
-        text += (
-            "Smoke is diagnostic: two examples; accuracy gate is disabled.\n\n"
-            if args.smoke
-            else (
-                "GSM8K: 200 examples; maximum "
-                f"{GSM8K_MAX_RELATIVE_DROP:.0%} relative drop from recorded references.\n\n"
-            )
+    standard_rows = [row for row in rows if row["case"] not in CUSTOMER_VAL_CASES]
+    cval_case_rows = [row for row in rows if row["case"] in CUSTOMER_VAL_CASES]
+    sections = []
+
+    if standard_rows or not cval_case_rows:
+        std_failed = bool(
+            errors or any(row["status"] != "passed" for row in standard_rows)
         )
-    if not pressure_only:
-        text += "Performance thresholds are advisory.\n\n"
-        text += "| Case | Status | GSM8K | Reference / minimum | Output tokens/s | QPS | TTFT (ms) | TPOT (ms) | Accept length | Multimodal |\n"
-        text += "|---|---|---:|---:|---:|---:|---:|---:|---:|---|\n"
-        for row in rows:
-            accuracy, perf = row.get("accuracy", {}), row.get("performance", {})
-            score = f"{accuracy['score']:.2%}" if accuracy else "—"
-            minimum = row["baseline"] * (1 - GSM8K_MAX_RELATIVE_DROP)
-            metrics = [
-                f"{perf[key]:.3f}" if perf.get(key) is not None else "—"
-                for key in (
-                    "output_throughput",
-                    "request_throughput",
-                    "mean_ttft_ms",
-                    "mean_tpot_ms",
-                    "accept_length",
+        title = "Qwen4 daily pressure" if pressure_only else "Qwen4 evaluation"
+        std_total = sum(1 for c in CASES if c[0] not in CUSTOMER_VAL_CASES)
+        text = f"## {title} — {'Failed' if std_failed else 'Passed'}\n\n"
+        text += f"Cases passed: **{sum(row['status'] == 'passed' for row in standard_rows)}/{len(standard_rows)}**. "
+        text += f"Coverage: {len(standard_rows)}/{std_total} selected cases. "
+        text += (
+            "Multimodal: serving cases require assistant text, rocJPEG activation and "
+            "successful request-batch decoding; R-Fork checks startup and transferred weights.\n\n"
+        )
+        if pressure_only:
+            text += "Pressure: serving cases require request completion, a multimodal response, and final server-log checks.\n\n"
+            if args.smoke:
+                text += "Smoke is diagnostic: one two-request pressure round.\n\n"
+            text += "| Case | Status | Multimodal |\n|---|---|---|\n"
+            for row in standard_rows:
+                status = "passed" if row["status"] == "passed" else "failed"
+                mm_status = multimodal_status(row)
+                text += f"| {row['case']} | {status} | {mm_status} |\n"
+        else:
+            text += (
+                "Smoke is diagnostic: two examples; accuracy gate is disabled.\n\n"
+                if args.smoke
+                else (
+                    "GSM8K: 200 examples; maximum "
+                    f"{GSM8K_MAX_RELATIVE_DROP:.0%} relative drop from recorded references.\n\n"
                 )
-            ]
-            text += (
-                f"| {row['case']} | {row['status']} | {score} | {row['baseline']:.2%} / {minimum:.2%} | "
-                + " | ".join(metrics)
-                + f" | {multimodal_status(row)} |\n"
             )
-    for row in rows:
-        rfork = row.get("rfork")
-        if rfork:
-            text += (
-                f"\n{row['case']}: R-Fork instance ready in {rfork['startup_s']:.1f} s "
-                f"(load_weight {rfork['load_weight_s']} s); "
-                f"{rfork['tensors_per_rank']} tensors per rank match the seed.\n"
-            )
+            text += "Performance thresholds are advisory.\n\n"
+            text += "| Case | Status | GSM8K | Reference / minimum | Output tokens/s | QPS | TTFT (ms) | TPOT (ms) | Accept length | Multimodal |\n"
+            text += "|---|---|---:|---:|---:|---:|---:|---:|---:|---|\n"
+            for row in standard_rows:
+                accuracy, perf = row.get("accuracy", {}), row.get("performance", {})
+                score = f"{accuracy['score']:.2%}" if accuracy else "—"
+                minimum = row["baseline"] * (1 - GSM8K_MAX_RELATIVE_DROP)
+                metrics = [
+                    f"{perf[key]:.3f}" if perf.get(key) is not None else "—"
+                    for key in (
+                        "output_throughput",
+                        "request_throughput",
+                        "mean_ttft_ms",
+                        "mean_tpot_ms",
+                        "accept_length",
+                    )
+                ]
+                text += (
+                    f"| {row['case']} | {row['status']} | {score} | {row['baseline']:.2%} / {minimum:.2%} | "
+                    + " | ".join(metrics)
+                    + f" | {multimodal_status(row)} |\n"
+                )
+        for row in standard_rows:
+            rfork = row.get("rfork")
+            if rfork:
+                text += (
+                    f"\n{row['case']}: R-Fork instance ready in {rfork['startup_s']:.1f} s "
+                    f"(load_weight {rfork['load_weight_s']} s); "
+                    f"{rfork['tensors_per_rank']} tensors per rank match the seed.\n"
+                )
+        sections.append(text.rstrip())
+
+    if cval_case_rows:
+        cval_failed = any(row["status"] != "passed" for row in cval_case_rows)
+        ctext = f"## Qwen4 customer validation — {'Failed' if cval_failed else 'Passed'}\n\n"
+        ctext += (
+            f"Cases passed: **{sum(row['status'] == 'passed' for row in cval_case_rows)}/{len(cval_case_rows)}**. "
+            "Workload: 12k input / 350 output tokens, 0.55 prefix cache (Radix Cache on). "
+            "Performance thresholds are advisory.\n\n"
+        )
+        ctext += "| Case | Status | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Mean E2E (ms) | QPS | QPS/GPU |\n"
+        ctext += "|---|---|---:|---:|---:|---:|---:|---:|\n"
+        for row in cval_case_rows:
+            pts = row.get("customer_validation") or []
+            if pts:
+                for pt in pts:
+                    ctext += (
+                        f"| {row['case']} | {row['status']} | {pt['concurrency']} | "
+                        f"{pt['mean_ttft_ms']:.3f} | {pt['mean_tpot_ms']:.3f} | "
+                        f"{pt['mean_e2el_ms']:.3f} | {pt['request_throughput']:.4f} | "
+                        f"{pt['qps_per_gpu']:.4f} |\n"
+                    )
+            else:
+                ctext += f"| {row['case']} | {row['status']} | — | — | — | — | — | — |\n"
+        sections.append(ctext.rstrip())
+
+    text = "\n\n---\n\n".join(sections)
     for error in errors + [
         f"{row['case']}: {e}" for row in rows for e in row["errors"]
     ]:
@@ -1121,20 +1417,25 @@ def run(args):
         for case in cases
     ]
     errors = []
+    customer_val_only = bool(cases) and all(c[3] == "customer_val" for c in cases)
     try:
         client = Path(args.client_root).resolve()
-        if not pressure and (
-            command(["git", "-C", str(client), "rev-parse", "HEAD"]) != CLIENT_SHA
-            or command(
-                [
-                    "git",
-                    "-C",
-                    str(client),
-                    "status",
-                    "--porcelain",
-                    "--",
-                    "python/sglang",
-                ]
+        if (
+            not pressure
+            and not customer_val_only
+            and (
+                command(["git", "-C", str(client), "rev-parse", "HEAD"]) != CLIENT_SHA
+                or command(
+                    [
+                        "git",
+                        "-C",
+                        str(client),
+                        "status",
+                        "--porcelain",
+                        "--",
+                        "python/sglang",
+                    ]
+                )
             )
         ):
             raise ValueError(f"Evaluator must be a clean checkout at {CLIENT_SHA}")
@@ -1142,7 +1443,11 @@ def run(args):
             args.datasets_root or Path(args.models_root) / "benchmark_datasets"
         )
         for relative, expected in DATASETS.items():
-            if pressure or (args.accuracy_only and relative != "gsm8k/test.jsonl"):
+            if (
+                pressure
+                or customer_val_only
+                or (args.accuracy_only and relative != "gsm8k/test.jsonl")
+            ):
                 continue
             with (datasets / relative).open("rb") as stream:
                 checksum = hashlib.sha256()
@@ -1327,10 +1632,90 @@ def install():
     )
 
 
+def summarize_customer_val(args):
+    """Validate per-concurrency JSONs from the 2-container run and emit CSV + summary."""
+    case_name = args.case.strip() or "Qwen3.8-Flash-TP2-MTP-CustomerVal"
+    definition = next((c for c in CASES if c[0] == case_name), None)
+    if definition is None:
+        raise ValueError(f"Unknown case: {case_name}")
+    tp = definition[2]
+    concurrencies = parse_concurrencies(args.customer_val_concurrencies)
+    output = Path(args.output).resolve()
+    case_dir = output / case_name
+    row = {"case": case_name, "baseline": 0.0, "status": "passed", "errors": []}
+    points = []
+    for conc in concurrencies:
+        point_dir = case_dir / f"c{conc}"
+        log_path = point_dir / "customer_validation.log"
+        log_text = log_path.read_text(errors="replace") if log_path.is_file() else ""
+        try:
+            jsons = sorted(
+                (p for p in point_dir.glob("*.json") if p.name not in ("launch.json", "server-info.json")),
+                key=lambda p: p.stat().st_mtime,
+            )
+            if not jsons:
+                raise ValueError(f"Missing customer validation JSON in {point_dir}")
+            pt = validate_customer_val_result(jsons[-1], conc, tp, smoke=args.smoke)
+            points.append(pt)
+        except Exception as exc:
+            row["status"] = "failed"
+            row["errors"].append(f"C={conc}: {exc}")
+    row["customer_validation"] = points
+    if points:
+        last = points[-1]
+        row["performance"] = {
+            "completed": last["completed"],
+            "mean_ttft_ms": last["mean_ttft_ms"],
+            "mean_tpot_ms": last["mean_tpot_ms"],
+            "mean_e2el_ms": last["mean_e2el_ms"],
+            "request_throughput": last["request_throughput"],
+            "qps_per_gpu": last["qps_per_gpu"],
+        }
+        csv_path = case_dir / "customer_validation.csv"
+        with csv_path.open("w", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(
+                [
+                    "Concurrency (num-workers=1)",
+                    "TP",
+                    "MTP",
+                    "TTFT(ms)",
+                    "TPOT(ms)",
+                    "E2E(ms)",
+                    "QPS",
+                    "QPS/GPU",
+                ]
+            )
+            for p in points:
+                writer.writerow(
+                    [
+                        p["concurrency"],
+                        p["tp"],
+                        p["mtp"],
+                        f"{p['mean_ttft_ms']:.3f}",
+                        f"{p['mean_tpot_ms']:.3f}",
+                        f"{p['mean_e2el_ms']:.3f}",
+                        f"{p['request_throughput']:.6f}",
+                        f"{p['qps_per_gpu']:.6f}",
+                    ]
+                )
+    rc = summary(output, [row], args, [])
+    md_text = (output / "summary.md").read_text()
+    print(md_text, flush=True)
+    step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if step_summary:
+        with Path(step_summary).open("a") as stream:
+            stream.write(md_text)
+    return rc
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "command", nargs="?", choices=("run", "install", "summarize"), default="run"
+        "command",
+        nargs="?",
+        choices=("run", "install", "summarize", "customer-val-summarize"),
+        default="run",
     )
     parser.add_argument("--output", default="qwen4-results")
     parser.add_argument(
@@ -1339,6 +1724,9 @@ def main():
     parser.add_argument("--models-root", default="/models")
     parser.add_argument("--datasets-root")
     parser.add_argument("--client-root", default="/ci/client")
+    parser.add_argument("--customer-val-root", default="/ci/customer-validation")
+    parser.add_argument("--customer-val-src", default="/ci/customer-validation-src")
+    parser.add_argument("--customer-val-concurrencies", default="14")
     parser.add_argument("--port", type=int, default=7080)
     parser.add_argument(
         "--gpus", default=os.environ.get("HIP_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7")
@@ -1366,6 +1754,8 @@ def main():
     try:
         if args.command == "summarize":
             return summarize_ci()
+        if args.command == "customer-val-summarize":
+            return summarize_customer_val(args)
         devices = args.gpus.split(",")
         if any(not device.isdigit() for device in devices) or len(set(devices)) != len(
             devices

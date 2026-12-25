@@ -74,6 +74,10 @@ concurrency:
 jobs:
   validate:
     name: Qwen4 CPU validation
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.action != 'labeled' ||
+      github.event.label.name != 'run-customer-validation'
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.sources.outputs.matrix }}
@@ -277,7 +281,10 @@ jobs:
     needs: [validate, gpu]
     if: >-
       always() &&
-      (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+      (github.event_name != 'pull_request' ||
+       (!github.event.pull_request.draft &&
+        (github.event.action != 'labeled' ||
+         github.event.label.name != 'run-customer-validation')))
     runs-on: ubuntu-latest
     permissions:
       actions: read
