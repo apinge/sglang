@@ -29,6 +29,7 @@ CUSTOMER_VAL_SPECS = {
         "model": "Qwen3.8-Flash-Next-PTPC-FP8-PLE-BF16",
         "tp": 2,
         "mtp": True,
+        "default_concurrencies": (14,),
         "launch_script": "launch_qwen38_flash_next_fp8_mi308x_pure_tp_4_or_8_or_2.sh",
         "client_script": "benchmark_example-20261013-363695ea/run_benchmark_example_perf_qwen38.sh",
         "workload": "12k in / 350 out, 0.55 prefix cache",
@@ -37,6 +38,7 @@ CUSTOMER_VAL_SPECS = {
         "model": "Qwen4-35B-A3B-PTPC-FP8-PLE-BF16",
         "tp": 2,
         "mtp": True,
+        "default_concurrencies": (6,),
         "launch_script": "launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh",
         "client_script": "benchmark_example-20261013-363695ea/run_benchmark_example_perf_qwen4.sh",
         "workload": "12k in / 100 out, 0.42 prefix cache",
@@ -45,6 +47,7 @@ CUSTOMER_VAL_SPECS = {
         "model": "Qwen4-35B-A3B-PTPC-FP8-PLE-BF16",
         "tp": 2,
         "mtp": False,
+        "default_concurrencies": (4,),
         "launch_script": "launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh",
         "client_script": "benchmark_example-20261013-363695ea/run_benchmark_example_perf_qwen4.sh",
         "workload": "12k in / 100 out, 0.42 prefix cache",
@@ -188,9 +191,9 @@ MULTIMODAL_CASES = {
 }
 
 
-def parse_concurrencies(raw):
+def parse_concurrencies(raw, default=DEFAULT_CUSTOMER_VAL_CONCURRENCIES):
     if not raw or not raw.strip():
-        return list(DEFAULT_CUSTOMER_VAL_CONCURRENCIES)
+        return list(default)
     values = []
     for part in raw.split(","):
         token = part.strip()
@@ -200,7 +203,7 @@ def parse_concurrencies(raw):
             raise ValueError(f"Invalid concurrency value: {token!r}")
         values.append(int(token))
     if not values:
-        return list(DEFAULT_CUSTOMER_VAL_CONCURRENCIES)
+        return list(default)
     return values
 
 
@@ -1507,12 +1510,15 @@ def summarize_customer_val(args):
     unknown = [c for c in case_names if c not in CUSTOMER_VAL_SPECS]
     if unknown:
         raise ValueError(f"Unknown customer validation cases: {', '.join(unknown)}")
-    concurrencies = parse_concurrencies(args.customer_val_concurrencies)
+    override_raw = getattr(args, "customer_val_concurrencies", "") or ""
     output = Path(args.output).resolve()
     rows = []
     for case_name in case_names:
         spec = CUSTOMER_VAL_SPECS[case_name]
         tp, mtp = spec["tp"], spec["mtp"]
+        concurrencies = parse_concurrencies(
+            override_raw, default=spec["default_concurrencies"]
+        )
         case_dir = output / case_name
         row = {"case": case_name, "baseline": 0.0, "status": "passed", "errors": []}
         points = []
@@ -1603,7 +1609,7 @@ def main():
     parser.add_argument("--models-root", default="/models")
     parser.add_argument("--datasets-root")
     parser.add_argument("--client-root", default="/ci/client")
-    parser.add_argument("--customer-val-concurrencies", default="14")
+    parser.add_argument("--customer-val-concurrencies", default="")
     parser.add_argument("--port", type=int, default=7080)
     parser.add_argument(
         "--gpus", default=os.environ.get("HIP_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7")

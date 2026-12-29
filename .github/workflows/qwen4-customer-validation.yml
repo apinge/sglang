@@ -29,9 +29,9 @@ on:
         type: string
         default: ''
       customer_val_concurrencies:
-        description: 'Comma-separated MAX_CONCURRENCY values (e.g. 14, 12, or 18,16,14,12,8,1)'
+        description: 'Optional MAX_CONCURRENCY override (empty uses per-case default: 14 / 6 / 4)'
         type: string
-        default: '14'
+        default: ''
       smoke:
         description: 'Diagnostic smoke run (relaxed completed count check)'
         type: boolean
@@ -108,7 +108,7 @@ jobs:
         id: sources
         env:
           SELECTED_CASES: ${{ inputs.case }}
-          RAW_CONCURRENCIES: ${{ inputs.customer_val_concurrencies || '14' }}
+          RAW_CONCURRENCIES: ${{ inputs.customer_val_concurrencies }}
         run: |
           python3 - <<'PY'
           import os, subprocess, sys
@@ -123,7 +123,8 @@ jobs:
           if unknown:
               raise SystemExit(f"Unknown customer validation cases: {', '.join(unknown)}")
           cases = [c for c in all_cases if not raw_sel or c in raw_sel]
-          concs = parse_concurrencies(os.environ.get("RAW_CONCURRENCIES", "14"))
+          raw_conc = os.environ.get("RAW_CONCURRENCIES", "").strip()
+          concs_str = ",".join(map(str, parse_concurrencies(raw_conc))) if raw_conc else ""
           revisions = {
               name: subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True).strip()
               for name, path in (
@@ -136,7 +137,7 @@ jobs:
           outputs = {
               **revisions,
               "sglang_repository": os.environ["SGLANG_REPOSITORY"],
-              "concurrencies": ",".join(map(str, concs)),
+              "concurrencies": concs_str,
               "cases": ",".join(cases),
           }
           with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
@@ -144,7 +145,7 @@ jobs:
                   stream.write(f"{k}={v}\n")
           print("Selected cases:", outputs["cases"])
           print("Frozen revisions:", revisions)
-          print("Concurrencies:", outputs["concurrencies"])
+          print("Concurrencies override:", outputs["concurrencies"] or "(per-case defaults)")
           PY
 
   customer-validation:
@@ -232,24 +233,26 @@ jobs:
           flock 9
 
           IFS=',' read -ra CASE_LIST <<< "$CASES_CSV"
-          IFS=',' read -ra CONC_LIST <<< "$CONCURRENCIES"
 
           for CASE_NAME in "${CASE_LIST[@]}"; do
-            eval "$(python3 - "$CASE_NAME" <<'PY'
+            eval "$(python3 - "$CASE_NAME" "$CONCURRENCIES" <<'PY'
           import shlex, sys
           sys.path.insert(0, "scripts/ci")
-          from qwen4_ci import CUSTOMER_VAL_SPECS
+          from qwen4_ci import CUSTOMER_VAL_SPECS, parse_concurrencies
           s = CUSTOMER_VAL_SPECS[sys.argv[1]]
+          concs = parse_concurrencies(sys.argv[2], default=s["default_concurrencies"])
           print(f"MODEL_NAME={shlex.quote(s['model'])}")
           print(f"TP_SIZE={s['tp']}")
           print(f"MTP_FLAG={1 if s['mtp'] else 0}")
           print(f"LAUNCH_SCRIPT={shlex.quote(s['launch_script'])}")
           print(f"CLIENT_SCRIPT={shlex.quote(s['client_script'])}")
+          print(f"CASE_CONCS={shlex.quote(','.join(map(str, concs)))}")
           PY
           )"
             MODEL_DIR="/models/$MODEL_NAME"
             CASE_OUT="$RESULTS/evaluation/$CASE_NAME"
             mkdir -p "$CASE_OUT"
+            IFS=',' read -ra CONC_LIST <<< "$CASE_CONCS"
 
             for C in "${CONC_LIST[@]}"; do
               POINT_DIR="$CASE_OUT/c${C}"
