@@ -1,0 +1,388 @@
+name: Qwen4 Customer Validation
+
+on:
+  pull_request_target:
+    branches: [qwen4_v0.5.21]
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      sglang_ref:
+        description: 'SGLang ref (branch, SHA, or refs/pull/<PR>/head); empty uses qwen4_v0.5.21'
+        type: string
+        default: ''
+      aiter_ref:
+        description: 'AITER ref; empty uses qwen38-flash-next-dev'
+        type: string
+        default: ''
+      pyhip_ref:
+        description: 'pyhip ref; empty uses dev'
+        type: string
+        default: ''
+      customer_val_ref:
+        description: 'apinge/customer-validation ref; empty uses main'
+        type: string
+        default: ''
+      case:
+        description: 'Comma-separated customer validation case IDs; empty runs all 3 cases'
+        type: string
+        default: ''
+      customer_val_concurrencies:
+        description: 'Optional MAX_CONCURRENCY override (empty uses per-case default: 14 / 6 / 4)'
+        type: string
+        default: ''
+      smoke:
+        description: 'Diagnostic smoke run (relaxed completed count check)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: qwen4-customer-val-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Customer Validation CPU Check
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request_target' &&
+       !github.event.pull_request.draft &&
+       github.event.label.name == 'run-customer-validation')
+    runs-on: ubuntu-latest
+    outputs:
+      cases: ${{ steps.sources.outputs.cases }}
+      harness_sha: ${{ steps.sources.outputs.harness_sha }}
+      sglang_repository: ${{ steps.sources.outputs.sglang_repository }}
+      sglang_sha: ${{ steps.sources.outputs.sglang_sha }}
+      aiter_sha: ${{ steps.sources.outputs.aiter_sha }}
+      pyhip_sha: ${{ steps.sources.outputs.pyhip_sha }}
+      concurrencies: ${{ steps.sources.outputs.concurrencies }}
+    env:
+      SGLANG_REPOSITORY: apinge/sglang
+      SGLANG_REF: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/head', github.event.pull_request.number) || inputs.sglang_ref || 'qwen4_v0.5.21' }}
+      AITER_REF: ${{ inputs.aiter_ref || 'qwen38-flash-next-dev' }}
+      PYHIP_REF: ${{ inputs.pyhip_ref || 'dev' }}
+    steps:
+      - name: Checkout trusted CI harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: apinge/sglang
+          ref: qwen4_v0.5.21
+          persist-credentials: false
+      - name: Validate CI driver unit tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/qwen4-tests"
+          "$RUNNER_TEMP/qwen4-tests/bin/pip" install pytest==8.3.5
+          "$RUNNER_TEMP/qwen4-tests/bin/python" -m pytest scripts/ci/test_qwen4_ci.py -q
+      - name: Checkout candidate SGLang to freeze SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.SGLANG_REPOSITORY }}
+          ref: ${{ env.SGLANG_REF }}
+          path: candidate
+          persist-credentials: false
+      - name: Checkout AITER to freeze SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: apinge/aiter
+          ref: ${{ env.AITER_REF }}
+          path: aiter-source
+          persist-credentials: false
+      - name: Checkout pyhip to freeze SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: tingqli/pyhip
+          ref: ${{ env.PYHIP_REF }}
+          path: pyhip-source
+          persist-credentials: false
+      - name: Freeze revisions and select customer validation cases
+        id: sources
+        env:
+          SELECTED_CASES: ${{ inputs.case }}
+          RAW_CONCURRENCIES: ${{ inputs.customer_val_concurrencies }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts/ci")
+          from qwen4_ci import CUSTOMER_VAL_SPECS, parse_concurrencies
+
+          all_cases = list(CUSTOMER_VAL_SPECS.keys())
+          raw_sel = [c.strip() for c in os.environ.get("SELECTED_CASES", "").split(",") if c.strip()]
+          unknown = [c for c in raw_sel if c not in CUSTOMER_VAL_SPECS]
+          if unknown:
+              raise SystemExit(f"Unknown customer validation cases: {', '.join(unknown)}")
+          cases = [c for c in all_cases if not raw_sel or c in raw_sel]
+          raw_conc = os.environ.get("RAW_CONCURRENCIES", "").strip()
+          concs_str = ",".join(map(str, parse_concurrencies(raw_conc))) if raw_conc else ""
+          revisions = {
+              name: subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True).strip()
+              for name, path in (
+                  ("harness_sha", "."),
+                  ("sglang_sha", "candidate"),
+                  ("aiter_sha", "aiter-source"),
+                  ("pyhip_sha", "pyhip-source"),
+              )
+          }
+          outputs = {
+              **revisions,
+              "sglang_repository": os.environ["SGLANG_REPOSITORY"],
+              "concurrencies": concs_str,
+              "cases": ",".join(cases),
+          }
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
+              for k, v in outputs.items():
+                  stream.write(f"{k}={v}\n")
+          print("Selected cases:", outputs["cases"])
+          print("Frozen revisions:", revisions)
+          print("Concurrencies override:", outputs["concurrencies"] or "(per-case defaults)")
+          PY
+
+  customer-validation:
+    name: Qwen4 Customer Validation (MI308X)
+    needs: validate
+    environment: customer-validation
+    runs-on: ${{ fromJSON(vars.QWEN4_RUNNER_LABELS || '["self-hosted"]') }}
+    timeout-minutes: 180
+    env:
+      QWEN4_WORK_ROOT: ${{ vars.QWEN4_WORK_ROOT || '/tmp' }}
+      MODELS_ROOT: ${{ vars.QWEN4_MODELS_ROOT || '/raid/models' }}
+      BASE_IMAGE: ${{ vars.QWEN4_BASE_IMAGE || 'rocm/ali-private:ubuntu22.04_rocm7.14.0_cp310_torch2.12.0_sglang_4d63dea_aiter_514c166_20261105_v2' }}
+      IMAGE: qwen4-cval:${{ github.run_id }}-${{ github.run_attempt }}
+      SERVER_CONTAINER: qwen4-cval-srv-${{ github.run_id }}-${{ github.run_attempt }}
+      CLIENT_CONTAINER: qwen4-cval-cli-${{ github.run_id }}-${{ github.run_attempt }}
+      CUSTOMER_VAL_REF: ${{ inputs.customer_val_ref || 'main' }}
+    steps:
+      - name: Checkout trusted CI harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: apinge/sglang
+          ref: ${{ needs.validate.outputs.harness_sha }}
+          persist-credentials: false
+      - name: Checkout candidate SGLang source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ needs.validate.outputs.sglang_repository }}
+          ref: ${{ needs.validate.outputs.sglang_sha }}
+          path: candidate
+          persist-credentials: false
+      - name: Prepare work dirs
+        run: |
+          mkdir -p "$QWEN4_WORK_ROOT"
+          work_dir=$(mktemp -d "$QWEN4_WORK_ROOT/qwen4-cval.XXXXXX")
+          mkdir -p "$work_dir/results/evaluation" \
+                   "$work_dir/docker" "$work_dir/buildx"
+          echo "RESULTS=$work_dir/results" >> "$GITHUB_ENV"
+          echo "DOCKER_CONFIG=$work_dir/docker" >> "$GITHUB_ENV"
+          echo "BUILDX_CONFIG=$work_dir/buildx" >> "$GITHUB_ENV"
+      - name: Require cached base image
+        run: |
+          docker info >/dev/null
+          if ! docker image inspect "$BASE_IMAGE" >/dev/null 2>&1; then
+            echo "::error::Base image $BASE_IMAGE is not cached on this runner."
+            exit 1
+          fi
+      - name: Build candidate SGLang server image (once for all cases)
+        env:
+          AITER_REF: ${{ needs.validate.outputs.aiter_sha }}
+          PYHIP_REF: ${{ needs.validate.outputs.pyhip_sha }}
+        run: |
+          docker build --builder default --pull=false --network=host --progress=plain \
+            --build-arg "AITER_REF=$AITER_REF" \
+            --build-arg "PYHIP_REF=$PYHIP_REF" \
+            --build-arg "BASE_IMAGE=$BASE_IMAGE" \
+            --build-arg SGLANG_SOURCE=candidate \
+            -f evaluation/Dockerfile.ci -t "$IMAGE" . \
+            2>&1 | tee "$RESULTS/build.log"
+      - name: Checkout private customer-validation suite (after docker build)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: apinge/customer-validation
+          ref: ${{ env.CUSTOMER_VAL_REF }}
+          token: ${{ secrets.CUSTOMER_VALIDATION_TOKEN }}
+          path: customer-validation
+          persist-credentials: false
+      - name: Strip private git metadata
+        run: rm -rf -- "$PWD/customer-validation/.git"
+      - name: Run isolated 2-container customer validation across selected cases
+        env:
+          CASES_CSV: ${{ needs.validate.outputs.cases }}
+          CONCURRENCIES: ${{ needs.validate.outputs.concurrencies }}
+          SMOKE: ${{ inputs.smoke }}
+        run: |
+          set -euo pipefail
+          touch /tmp/qwen4-mi308x.lock
+
+          cleanup_containers() {
+            docker rm -f "$CLIENT_CONTAINER" >/dev/null 2>&1 || true
+            docker rm -f "$SERVER_CONTAINER" >/dev/null 2>&1 || true
+          }
+          trap cleanup_containers EXIT INT TERM
+
+          exec 9<>/tmp/qwen4-mi308x.lock
+          flock 9
+
+          IFS=',' read -ra CASE_LIST <<< "$CASES_CSV"
+
+          for CASE_NAME in "${CASE_LIST[@]}"; do
+            eval "$(python3 - "$CASE_NAME" "$CONCURRENCIES" <<'PY'
+          import shlex, sys
+          sys.path.insert(0, "scripts/ci")
+          from qwen4_ci import CUSTOMER_VAL_SPECS, parse_concurrencies
+          s = CUSTOMER_VAL_SPECS[sys.argv[1]]
+          concs = parse_concurrencies(sys.argv[2], default=s["default_concurrencies"])
+          print(f"MODEL_NAME={shlex.quote(s['model'])}")
+          print(f"TP_SIZE={s['tp']}")
+          print(f"MTP_FLAG={1 if s['mtp'] else 0}")
+          print(f"LAUNCH_SCRIPT={shlex.quote(s['launch_script'])}")
+          print(f"CLIENT_SCRIPT={shlex.quote(s['client_script'])}")
+          print(f"CASE_CONCS={shlex.quote(','.join(map(str, concs)))}")
+          PY
+          )"
+            MODEL_DIR="/models/$MODEL_NAME"
+            CASE_OUT="$RESULTS/evaluation/$CASE_NAME"
+            mkdir -p "$CASE_OUT"
+            IFS=',' read -ra CONC_LIST <<< "$CASE_CONCS"
+
+            for C in "${CONC_LIST[@]}"; do
+              POINT_DIR="$CASE_OUT/c${C}"
+              mkdir -p "$POINT_DIR"
+              SERVED_NAME="qwen4-cval-${GITHUB_RUN_ID}-${CASE_NAME}-c${C}"
+              PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+              echo "=== Starting isolated server (Container A) for ${CASE_NAME} C=${C} on port ${PORT} ==="
+
+              # Pick TP_SIZE idle gfx942 GPUs using the exact same qwen4_ci.select_gpus() mechanism as qwen4-ci.yml.
+              GPUS=$(docker run -i --pull=never --rm --device /dev/kfd --device /dev/dri --group-add video \
+                -v "$PWD/scripts/ci/qwen4_ci.py:/ci/sglang/scripts/ci/qwen4_ci.py:ro" \
+                "$BASE_IMAGE" python3 - "$TP_SIZE" <<'PY'
+          import importlib.util, os, sys
+          spec = importlib.util.spec_from_file_location("qwen4_ci", "/ci/sglang/scripts/ci/qwen4_ci.py")
+          ci = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(ci)
+          devices = os.environ.get("HIP_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7").split(",")
+          print(",".join(ci.select_gpus(ci.clean_environment(), devices, int(sys.argv[1]))))
+          PY
+          )
+              echo "Selected GPUs for ${CASE_NAME} C=${C}: ${GPUS}"
+
+              # Container A (untrusted candidate PR code): NO customer-validation mount, NO secrets.
+              docker run --pull=never -d --name "$SERVER_CONTAINER" \
+                --device /dev/kfd --device /dev/dri \
+                --ipc=host --network=host --group-add video \
+                --ulimit nofile=65536:65536 --security-opt seccomp=unconfined \
+                -v "$MODELS_ROOT:/models:ro" \
+                -e HIP_VISIBLE_DEVICES="$GPUS" \
+                -e CUDA_VISIBLE_DEVICES="$GPUS" \
+                -e SERVER_PYTHON=python3 \
+                -e HOST=127.0.0.1 \
+                -e PORT="$PORT" \
+                -e MODEL_PATH="$MODEL_DIR" \
+                -e SERVED_MODEL_NAME="$SERVED_NAME" \
+                -e GPU_ARCHS=gfx942 \
+                -e TP_SIZE="$TP_SIZE" \
+                -e MTP="$MTP_FLAG" \
+                -e PLE_OFFLOAD_EMBEDDING=0 \
+                -e LOG_FILE=/dev/null \
+                "$IMAGE" \
+                bash "/ci/sglang/evaluation/$LAUNCH_SCRIPT"
+
+              docker logs -f "$SERVER_CONTAINER" > "$POINT_DIR/server.log" 2>&1 &
+              LOG_PID=$!
+
+              # Wait for readiness and verify served_model_name, TP, MTP (on/off), and Radix Cache ON.
+              python3 - "$PORT" "$TP_SIZE" "$MTP_FLAG" "$SERVED_NAME" "$SERVER_CONTAINER" "$POINT_DIR/server-info.json" <<'PY'
+          import json, subprocess, sys, time, urllib.request
+          port, tp, mtp, served, cname, out_path = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6]
+          url = f"http://127.0.0.1:{port}/get_server_info"
+          deadline = time.monotonic() + 1800
+          while time.monotonic() < deadline:
+              running = subprocess.check_output(
+                  ["docker", "inspect", "-f", "{{.State.Running}}", cname], text=True
+              ).strip()
+              if running != "true":
+                  raise SystemExit(f"Server container {cname} exited before ready")
+              try:
+                  with urllib.request.urlopen(url, timeout=5) as r:
+                      info = json.loads(r.read().decode())
+                  with open(out_path, "w") as f:
+                      json.dump(info, f, indent=2)
+                  if info.get("served_model_name") != served:
+                      raise SystemExit(f"Expected served_model_name={served!r}, got {info.get('served_model_name')!r}")
+                  if info.get("tp_size") != tp:
+                      raise SystemExit(f"Expected tp_size={tp}, got {info.get('tp_size')}")
+                  spec = info.get("speculative_algorithm")
+                  if mtp == 1 and spec != "EAGLE":
+                      raise SystemExit(f"Expected EAGLE MTP, got {spec!r}")
+                  if mtp == 0 and spec is not None:
+                      raise SystemExit(f"Expected speculative_algorithm=None for MTP=0, got {spec!r}")
+                  if info.get("disable_radix_cache") is not False:
+                      raise SystemExit(f"Expected disable_radix_cache=False, got {info.get('disable_radix_cache')}")
+                  print(f"Server ready on :{port}: served={served}, tp_size={tp}, mtp={mtp} (spec={spec}), disable_radix_cache=False", flush=True)
+                  sys.exit(0)
+              except SystemExit:
+                  raise
+              except Exception:
+                  time.sleep(5)
+          raise SystemExit("Timed out waiting for server readiness")
+          PY
+
+              # Container B (trusted base image, NO GPUs, NO candidate code): talks to Container A over HTTP only.
+              echo "=== Running trusted client (Container B) for ${CASE_NAME} C=${C} on port ${PORT} ==="
+              docker run --pull=never --rm --name "$CLIENT_CONTAINER" \
+                --network=host \
+                -v "$MODELS_ROOT:/models:ro" \
+                -v "$PWD/customer-validation:/ci/customer-validation-src:ro" \
+                -v "$POINT_DIR:/point" \
+                -e LLM_API_MODEL="$SERVED_NAME" \
+                -e LLM_LOCAL_TOKENIZER_PATH="$MODEL_DIR" \
+                -e PORT="$PORT" \
+                -e MAX_CONCURRENCY="$C" \
+                -e CLIENT_SCRIPT="$CLIENT_SCRIPT" \
+                "$BASE_IMAGE" \
+                bash -euo pipefail -c '
+                  rm -rf /ci/customer-validation
+                  cp -a /ci/customer-validation-src /ci/customer-validation
+                  REQ_DIR="/ci/customer-validation/benchmark_example-20261013-363695ea/benchmark_example-20261013-363695ea/request_rate"
+                  rm -rf "$REQ_DIR/results"
+                  mkdir -p "$REQ_DIR/results/perf"
+                  export REQUEST_RATE_DIR="$REQ_DIR"
+                  bash "/ci/customer-validation/$CLIENT_SCRIPT" \
+                    2>&1 | tee /point/customer_validation.log
+                  cp -a "$REQ_DIR/results/perf/"*.json /point/
+                '
+
+              docker cp "$SERVER_CONTAINER:/ci/build.json" "$RESULTS/build.json" || true
+              kill "$LOG_PID" 2>/dev/null || true
+              cleanup_containers
+            done
+          done
+
+          sum_args=(customer-val-summarize --output "$RESULTS/evaluation" --case "$CASES_CSV" --customer-val-concurrencies "$CONCURRENCIES")
+          if [ "$SMOKE" = true ]; then sum_args+=(--smoke); fi
+          python3 scripts/ci/qwen4_ci.py "${sum_args[@]}"
+      - name: Clean up containers, image, and private checkout
+        if: always()
+        run: |
+          docker rm -f "$CLIENT_CONTAINER" "$SERVER_CONTAINER" >/dev/null 2>&1 || true
+          docker image rm "$IMAGE" >/dev/null 2>&1 || true
+          if [ -n "${DOCKER_CONFIG:-}" ]; then rm -rf -- "$DOCKER_CONFIG"; fi
+          rm -rf -- "$PWD/customer-validation"
+      - name: Upload customer validation results
+        if: always() && env.RESULTS != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qwen4-customer-val-results-${{ github.run_attempt }}
+          path: |
+            ${{ env.RESULTS }}/**
+            !${{ env.RESULTS }}/**/cache/**
+            !${{ env.RESULTS }}/**/core
+            !${{ env.RESULTS }}/**/core.*
+          if-no-files-found: warn
+          retention-days: 30
