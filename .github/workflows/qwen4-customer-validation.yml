@@ -263,10 +263,10 @@ jobs:
 
               # Pick TP_SIZE idle gfx942 GPUs using the exact same qwen4_ci.select_gpus() mechanism as qwen4-ci.yml.
               GPUS=$(docker run -i --pull=never --rm --device /dev/kfd --device /dev/dri --group-add video \
-                -v "$PWD/scripts/ci/qwen4_ci.py:/tmp/qwen4_ci.py:ro" \
+                -v "$PWD/scripts/ci/qwen4_ci.py:/ci/sglang/scripts/ci/qwen4_ci.py:ro" \
                 "$BASE_IMAGE" python3 - "$TP_SIZE" <<'PY'
           import importlib.util, os, sys
-          spec = importlib.util.spec_from_file_location("qwen4_ci", "/tmp/qwen4_ci.py")
+          spec = importlib.util.spec_from_file_location("qwen4_ci", "/ci/sglang/scripts/ci/qwen4_ci.py")
           ci = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(ci)
           devices = os.environ.get("HIP_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7").split(",")
