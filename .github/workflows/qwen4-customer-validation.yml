@@ -261,31 +261,16 @@ jobs:
               PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
               echo "=== Starting isolated server (Container A) for ${CASE_NAME} C=${C} on port ${PORT} ==="
 
-              # Pick TP_SIZE idle GPUs via amd-smi or rocm-smi; fail loudly if unavailable.
-              GPUS=$(python3 - "$TP_SIZE" <<'PY'
-          import json, re, subprocess, sys
-          need = int(sys.argv[1])
-          idle = []
-          try:
-              out = subprocess.check_output(
-                  ["amd-smi", "metric", "--usage", "--mem-usage", "--json"],
-                  text=True, timeout=15
-              )
-              data = json.loads(out)
-              items = data.get("gpu_data", data) if isinstance(data, dict) else data
-              for idx, g in enumerate(items):
-                  mem = g.get("mem_usage", {})
-                  used = mem.get("used_vram", {}).get("value", 0) if isinstance(mem, dict) else 0
-                  if used < 1024:
-                      idle.append(str(g.get("gpu", idx)))
-          except Exception:
-              out = subprocess.check_output(["rocm-smi", "--showmemuse"], text=True, timeout=15)
-              for m in re.finditer(r"GPU\[(\d+)\].*GPU Memory Allocated \(VRAM%\):\s*(\d+)", out):
-                  if int(m.group(2)) < 5:
-                      idle.append(m.group(1))
-          if len(idle) < need:
-              sys.exit(f"Need {need} idle GPUs, found only {idle}")
-          print(",".join(idle[:need]))
+              # Pick TP_SIZE idle gfx942 GPUs using the exact same qwen4_ci.select_gpus() mechanism as qwen4-ci.yml.
+              GPUS=$(docker run -i --pull=never --rm --device /dev/kfd --device /dev/dri --group-add video \
+                -v "$PWD/scripts/ci/qwen4_ci.py:/tmp/qwen4_ci.py:ro" \
+                "$BASE_IMAGE" python3 - "$TP_SIZE" <<'PY'
+          import importlib.util, os, sys
+          spec = importlib.util.spec_from_file_location("qwen4_ci", "/tmp/qwen4_ci.py")
+          ci = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(ci)
+          devices = os.environ.get("HIP_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7").split(",")
+          print(",".join(ci.select_gpus(ci.clean_environment(), devices, int(sys.argv[1]))))
           PY
           )
               echo "Selected GPUs for ${CASE_NAME} C=${C}: ${GPUS}"
