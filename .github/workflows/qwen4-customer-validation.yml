@@ -62,8 +62,8 @@ jobs:
       pyhip_sha: ${{ steps.sources.outputs.pyhip_sha }}
       concurrencies: ${{ steps.sources.outputs.concurrencies }}
     env:
-      SGLANG_REPOSITORY: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name || 'apinge/sglang' }}
-      SGLANG_REF: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || inputs.sglang_ref || github.sha }}
+      SGLANG_REPOSITORY: apinge/sglang
+      SGLANG_REF: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/head', github.event.pull_request.number) || inputs.sglang_ref || github.sha }}
       AITER_REF: ${{ inputs.aiter_ref || 'qwen38-flash-next-dev' }}
       PYHIP_REF: ${{ inputs.pyhip_ref || 'dev' }}
     steps:
@@ -161,17 +161,8 @@ jobs:
           ref: ${{ needs.validate.outputs.sglang_sha }}
           path: candidate
           persist-credentials: false
-      - name: Checkout private customer-validation suite
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: apinge/customer-validation
-          ref: ${{ env.CUSTOMER_VAL_REF }}
-          token: ${{ secrets.CUSTOMER_VALIDATION_TOKEN }}
-          path: customer-validation
-          persist-credentials: false
-      - name: Strip private git metadata and prepare work dirs
+      - name: Prepare work dirs
         run: |
-          rm -rf -- "$PWD/customer-validation/.git"
           mkdir -p "$QWEN4_WORK_ROOT"
           work_dir=$(mktemp -d "$QWEN4_WORK_ROOT/qwen4-cval.XXXXXX")
           mkdir -p "$work_dir/results/evaluation/Qwen3.8-Flash-TP2-MTP-CustomerVal" \
@@ -198,6 +189,16 @@ jobs:
             --build-arg SGLANG_SOURCE=candidate \
             -f evaluation/Dockerfile.ci -t "$IMAGE" . \
             2>&1 | tee "$RESULTS/build.log"
+      - name: Checkout private customer-validation suite (after docker build)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: apinge/customer-validation
+          ref: ${{ env.CUSTOMER_VAL_REF }}
+          token: ${{ secrets.CUSTOMER_VALIDATION_TOKEN }}
+          path: customer-validation
+          persist-credentials: false
+      - name: Strip private git metadata
+        run: rm -rf -- "$PWD/customer-validation/.git"
       - name: Run isolated 2-container customer validation (HTTP-only boundary)
         env:
           CONCURRENCIES: ${{ needs.validate.outputs.concurrencies }}
@@ -226,9 +227,10 @@ jobs:
             SERVED_NAME="qwen4-cval-${GITHUB_RUN_ID}-c${C}"
             echo "=== Starting isolated server (Container A) for MAX_CONCURRENCY=${C} ==="
 
-            # Pick 2 idle GPUs on the host using rocm-smi or fallback to 0,1.
+            # Pick 2 idle GPUs via amd-smi or rocm-smi; fail loudly if fewer than 2 are idle.
             GPUS=$(python3 - <<'PY'
-          import json, subprocess
+          import json, re, subprocess, sys
+          idle = []
           try:
               out = subprocess.check_output(
                   ["amd-smi", "metric", "--usage", "--mem-usage", "--json"],
@@ -236,15 +238,19 @@ jobs:
               )
               data = json.loads(out)
               items = data.get("gpu_data", data) if isinstance(data, dict) else data
-              idle = []
               for idx, g in enumerate(items):
                   mem = g.get("mem_usage", {})
                   used = mem.get("used_vram", {}).get("value", 0) if isinstance(mem, dict) else 0
                   if used < 1024:
                       idle.append(str(g.get("gpu", idx)))
-              print(",".join(idle[:2]) if len(idle) >= 2 else "0,1")
           except Exception:
-              print("0,1")
+              out = subprocess.check_output(["rocm-smi", "--showmemuse"], text=True, timeout=15)
+              for m in re.finditer(r"GPU\[(\d+)\].*GPU Memory Allocated \(VRAM%\):\s*(\d+)", out):
+                  if int(m.group(2)) < 5:
+                      idle.append(m.group(1))
+          if len(idle) < 2:
+              sys.exit(f"Need 2 idle GPUs, found only {idle}")
+          print(",".join(idle[:2]))
           PY
           )
             echo "Selected GPUs for C=${C}: ${GPUS}"
@@ -345,7 +351,7 @@ jobs:
           if [ -n "${DOCKER_CONFIG:-}" ]; then rm -rf -- "$DOCKER_CONFIG"; fi
           rm -rf -- "$PWD/customer-validation"
       - name: Upload customer validation results
-        if: always()
+        if: always() && env.RESULTS != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qwen4-customer-val-results-${{ github.run_attempt }}

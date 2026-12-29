@@ -26,13 +26,6 @@ PRESSURE_BENCHMARK = "benchmark_example-20261013-363695ea/concurrency"
 CUSTOMER_VAL_LABEL = "run-customer-validation"
 CUSTOMER_VAL_CASES = {"Qwen3.8-Flash-TP2-MTP-CustomerVal"}
 DEFAULT_CUSTOMER_VAL_CONCURRENCIES = (14,)
-CUSTOMER_VAL_ENTRY = (
-    "benchmark_example-20261013-363695ea/run_benchmark_example_perf_qwen38.sh"
-)
-CUSTOMER_VAL_REQUEST_RATE = (
-    "benchmark_example-20261013-363695ea/"
-    "benchmark_example-20261013-363695ea/request_rate"
-)
 GSM8K_MAX_RELATIVE_DROP = 0.03
 # R-Fork transfer groups listen on the seed; keep them outside the default
 # ip_local_port_range (32768-60999) so an ephemeral socket cannot take one.
@@ -817,190 +810,15 @@ def validate_customer_val_result(result_path, concurrency, tp, smoke=False):
     }
 
 
-def _find_customer_val_json(log_text, perf_dir, before_files):
-    matches = re.findall(r"Results saved to\s+(\S+\.json)", log_text)
-    for match in reversed(matches):
-        candidate = Path(match)
-        if not candidate.is_absolute():
-            candidate = Path(perf_dir).parent.parent / candidate
-        if candidate.is_file():
-            return candidate
-    after_files = sorted(
-        (p for p in Path(perf_dir).glob("*.json") if p.name not in before_files),
-        key=lambda p: p.stat().st_mtime,
-    )
-    if after_files:
-        return after_files[-1]
-    raise ValueError(f"Customer validation JSON result not found in {perf_dir}")
-
-
-def run_customer_val_case(case, args, directory, row):
-    name, model, tp, _mode, script, _baseline = case
-    model_path = Path(args.models_root).resolve() / model
-    if not (model_path / "config.json").is_file():
-        raise ValueError(f"Missing model: {model_path}")
-    devices = args.gpus.split(",")
-    if len(devices) < tp:
-        raise ValueError(f"{name} requires {tp} GPUs; --gpus supplies {len(devices)}")
-    concurrencies = parse_concurrencies(
-        getattr(args, "customer_val_concurrencies", "")
-    )
-    cval_root = Path(getattr(args, "customer_val_root", "/ci/customer-validation"))
-    cval_src = Path(
-        getattr(args, "customer_val_src", "/ci/customer-validation-src")
-    )
-    if cval_src.is_dir():
-        if cval_root.exists():
-            shutil.rmtree(cval_root)
-        shutil.copytree(
-            cval_src,
-            cval_root,
-            ignore=shutil.ignore_patterns(".git", "__pycache__", "results", "*.log"),
-        )
-    entry_script = cval_root / CUSTOMER_VAL_ENTRY
-    req_rate_dir = cval_root / CUSTOMER_VAL_REQUEST_RATE
-    if not entry_script.is_file() or not req_rate_dir.is_dir():
-        raise ValueError(
-            f"Missing customer-validation suite under {cval_root} "
-            f"(expected {CUSTOMER_VAL_ENTRY})"
-        )
-    perf_dir = req_rate_dir / "results" / "perf"
-    perf_dir.mkdir(parents=True, exist_ok=True)
-    selected_gpus = select_gpus(clean_environment(), devices, tp)
-    points = []
-    for conc in concurrencies:
-        point_dir = directory / f"c{conc}"
-        point_dir.mkdir()
-        served_name = f"qwen4-{os.getpid()}-{name}-c{conc}"
-        server_env = clean_environment(
-            SERVER_PYTHON=sys.executable,
-            HOST="127.0.0.1",
-            PORT=str(args.port),
-            MODEL_PATH=str(model_path),
-            SERVED_MODEL_NAME=served_name,
-            GPU_ARCHS="gfx942",
-            TP_SIZE=str(tp),
-            MTP="1",
-            PLE_OFFLOAD_EMBEDDING="0",
-            LOG_FILE=os.devnull,
-            HIP_VISIBLE_DEVICES=",".join(selected_gpus),
-            SGLANG_ROCM_GPU_JPEG_DECODE="1",
-            LIBVA_DRIVERS_PATH=os.environ.get("LIBVA_DRIVERS_PATH")
-            or f"{os.environ.get('ROCM_PATH') or '/opt/rocm'}/lib/rocm_sysdeps/lib",
-            LIBVA_DRIVER_NAME=os.environ.get("LIBVA_DRIVER_NAME") or "radeonsi",
-        )
-        with socket.socket() as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind(("127.0.0.1", args.port))
-        write_json(point_dir / "launch.json", {"script": script, "env": server_env})
-        with managed_process(
-            ["bash", str(EVALUATION / script)],
-            point_dir / "server.log",
-            server_env,
-            point_dir,
-        ) as server:
-            print(
-                f"{name} [C={conc}]: waiting for readiness; log: {point_dir / 'server.log'}",
-                flush=True,
-            )
-            info = wait_ready(
-                server,
-                f"http://127.0.0.1:{args.port}",
-                (name, model, tp, "mtp", script, 0.0),
-                model_path,
-                served_name,
-                args.server_timeout,
-            )
-            write_json(point_dir / "server-info.json", info)
-            if info.get("disable_radix_cache") is not False:
-                raise ValueError(
-                    f"{name} [C={conc}] requires Radix Cache enabled "
-                    f"(disable_radix_cache={info.get('disable_radix_cache')!r})"
-                )
-            before_files = {p.name for p in perf_dir.glob("*.json")}
-            client_env = clean_environment(
-                REQUEST_RATE_DIR=str(req_rate_dir),
-                LLM_API_MODEL=served_name,
-                LLM_LOCAL_TOKENIZER_PATH=str(model_path),
-                PORT=str(args.port),
-                MAX_CONCURRENCY=str(conc),
-            )
-            log_path = point_dir / "customer_validation.log"
-            with managed_process(
-                ["bash", str(entry_script)],
-                log_path,
-                client_env,
-                cval_root,
-            ) as client:
-                deadline = time.monotonic() + 3600
-                while client.poll() is None:
-                    if server.poll() is not None:
-                        raise RuntimeError(
-                            f"Server exited with code {server.returncode} during C={conc}"
-                        )
-                    if time.monotonic() > deadline:
-                        raise RuntimeError(
-                            f"Customer validation timed out at C={conc}"
-                        )
-                    time.sleep(1)
-                if client.returncode != 0:
-                    raise RuntimeError(
-                        f"Customer validation client exited {client.returncode} at C={conc}"
-                    )
-            log_text = log_path.read_text(errors="replace")
-            result_json = _find_customer_val_json(log_text, perf_dir, before_files)
-            shutil.copy2(result_json, point_dir / result_json.name)
-            point = validate_customer_val_result(
-                result_json, conc, tp, smoke=args.smoke
-            )
-            points.append(point)
-    row["customer_validation"] = points
-    if points:
-        last = points[-1]
-        row["performance"] = {
-            "completed": last["completed"],
-            "mean_ttft_ms": last["mean_ttft_ms"],
-            "mean_tpot_ms": last["mean_tpot_ms"],
-            "mean_e2el_ms": last["mean_e2el_ms"],
-            "request_throughput": last["request_throughput"],
-            "qps_per_gpu": last["qps_per_gpu"],
-        }
-    csv_path = directory / "customer_validation.csv"
-    with csv_path.open("w", newline="") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(
-            [
-                "Concurrency (num-workers=1)",
-                "TP",
-                "MTP",
-                "TTFT(ms)",
-                "TPOT(ms)",
-                "E2E(ms)",
-                "QPS",
-                "QPS/GPU",
-            ]
-        )
-        for p in points:
-            writer.writerow(
-                [
-                    p["concurrency"],
-                    p["tp"],
-                    p["mtp"],
-                    f"{p['mean_ttft_ms']:.3f}",
-                    f"{p['mean_tpot_ms']:.3f}",
-                    f"{p['mean_e2el_ms']:.3f}",
-                    f"{p['request_throughput']:.6f}",
-                    f"{p['qps_per_gpu']:.6f}",
-                ]
-            )
-
-
 def run_case(case, args, directory, row):
     name, model, tp, mode, script, baseline = case
     if mode == "rfork":
         return run_rfork_case(case, args, directory, row)
     if mode == "customer_val":
-        return run_customer_val_case(case, args, directory, row)
+        raise ValueError(
+            f"{name} uses the isolated 2-container workflow "
+            "(.github/workflows/qwen4-customer-validation.yml)"
+        )
     model_path = Path(args.models_root).resolve() / model
     if not (model_path / "config.json").is_file():
         raise ValueError(f"Missing model: {model_path}")
@@ -1646,8 +1464,6 @@ def summarize_customer_val(args):
     points = []
     for conc in concurrencies:
         point_dir = case_dir / f"c{conc}"
-        log_path = point_dir / "customer_validation.log"
-        log_text = log_path.read_text(errors="replace") if log_path.is_file() else ""
         try:
             jsons = sorted(
                 (p for p in point_dir.glob("*.json") if p.name not in ("launch.json", "server-info.json")),
@@ -1724,8 +1540,6 @@ def main():
     parser.add_argument("--models-root", default="/models")
     parser.add_argument("--datasets-root")
     parser.add_argument("--client-root", default="/ci/client")
-    parser.add_argument("--customer-val-root", default="/ci/customer-validation")
-    parser.add_argument("--customer-val-src", default="/ci/customer-validation-src")
     parser.add_argument("--customer-val-concurrencies", default="14")
     parser.add_argument("--port", type=int, default=7080)
     parser.add_argument(
