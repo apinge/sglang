@@ -1502,73 +1502,83 @@ def install():
 
 def summarize_customer_val(args):
     """Validate per-concurrency JSONs from the 2-container run and emit CSV + summary."""
-    case_name = args.case.strip() or "Qwen3.8-Flash-TP2-MTP-CustomerVal"
-    spec = CUSTOMER_VAL_SPECS.get(case_name)
-    if spec is None:
-        raise ValueError(f"Unknown customer validation case: {case_name}")
-    tp = spec["tp"]
-    mtp = spec["mtp"]
+    raw_cases = [c.strip() for c in (args.case or "").split(",") if c.strip()]
+    case_names = raw_cases or list(CUSTOMER_VAL_SPECS.keys())
+    unknown = [c for c in case_names if c not in CUSTOMER_VAL_SPECS]
+    if unknown:
+        raise ValueError(f"Unknown customer validation cases: {', '.join(unknown)}")
     concurrencies = parse_concurrencies(args.customer_val_concurrencies)
     output = Path(args.output).resolve()
-    case_dir = output / case_name
-    row = {"case": case_name, "baseline": 0.0, "status": "passed", "errors": []}
-    points = []
-    for conc in concurrencies:
-        point_dir = case_dir / f"c{conc}"
-        try:
-            jsons = sorted(
-                (p for p in point_dir.glob("*.json") if p.name not in ("launch.json", "server-info.json")),
-                key=lambda p: p.stat().st_mtime,
-            )
-            if not jsons:
-                raise ValueError(f"Missing customer validation JSON in {point_dir}")
-            pt = validate_customer_val_result(
-                jsons[-1], conc, tp, smoke=args.smoke, mtp=mtp
-            )
-            points.append(pt)
-        except Exception as exc:
-            row["status"] = "failed"
-            row["errors"].append(f"C={conc}: {exc}")
-    row["customer_validation"] = points
-    if points:
-        last = points[-1]
-        row["performance"] = {
-            "completed": last["completed"],
-            "mean_ttft_ms": last["mean_ttft_ms"],
-            "mean_tpot_ms": last["mean_tpot_ms"],
-            "mean_e2el_ms": last["mean_e2el_ms"],
-            "request_throughput": last["request_throughput"],
-            "qps_per_gpu": last["qps_per_gpu"],
-        }
-        csv_path = case_dir / "customer_validation.csv"
-        with csv_path.open("w", newline="") as stream:
-            writer = csv.writer(stream)
-            writer.writerow(
-                [
-                    "Concurrency (num-workers=1)",
-                    "TP",
-                    "MTP",
-                    "TTFT(ms)",
-                    "TPOT(ms)",
-                    "E2E(ms)",
-                    "QPS",
-                    "QPS/GPU",
-                ]
-            )
-            for p in points:
+    rows = []
+    for case_name in case_names:
+        spec = CUSTOMER_VAL_SPECS[case_name]
+        tp, mtp = spec["tp"], spec["mtp"]
+        case_dir = output / case_name
+        row = {"case": case_name, "baseline": 0.0, "status": "passed", "errors": []}
+        points = []
+        for conc in concurrencies:
+            point_dir = case_dir / f"c{conc}"
+            try:
+                jsons = sorted(
+                    (
+                        p
+                        for p in point_dir.glob("*.json")
+                        if p.name not in ("launch.json", "server-info.json")
+                    ),
+                    key=lambda p: p.stat().st_mtime,
+                )
+                if not jsons:
+                    raise ValueError(
+                        f"Missing customer validation JSON in {point_dir}"
+                    )
+                pt = validate_customer_val_result(
+                    jsons[-1], conc, tp, smoke=args.smoke, mtp=mtp
+                )
+                points.append(pt)
+            except Exception as exc:
+                row["status"] = "failed"
+                row["errors"].append(f"C={conc}: {exc}")
+        row["customer_validation"] = points
+        if points:
+            last = points[-1]
+            row["performance"] = {
+                "completed": last["completed"],
+                "mean_ttft_ms": last["mean_ttft_ms"],
+                "mean_tpot_ms": last["mean_tpot_ms"],
+                "mean_e2el_ms": last["mean_e2el_ms"],
+                "request_throughput": last["request_throughput"],
+                "qps_per_gpu": last["qps_per_gpu"],
+            }
+            csv_path = case_dir / "customer_validation.csv"
+            with csv_path.open("w", newline="") as stream:
+                writer = csv.writer(stream)
                 writer.writerow(
                     [
-                        p["concurrency"],
-                        p["tp"],
-                        p["mtp"],
-                        f"{p['mean_ttft_ms']:.3f}",
-                        f"{p['mean_tpot_ms']:.3f}",
-                        f"{p['mean_e2el_ms']:.3f}",
-                        f"{p['request_throughput']:.6f}",
-                        f"{p['qps_per_gpu']:.6f}",
+                        "Concurrency (num-workers=1)",
+                        "TP",
+                        "MTP",
+                        "TTFT(ms)",
+                        "TPOT(ms)",
+                        "E2E(ms)",
+                        "QPS",
+                        "QPS/GPU",
                     ]
                 )
-    rc = summary(output, [row], args, [])
+                for p in points:
+                    writer.writerow(
+                        [
+                            p["concurrency"],
+                            p["tp"],
+                            p["mtp"],
+                            f"{p['mean_ttft_ms']:.3f}",
+                            f"{p['mean_tpot_ms']:.3f}",
+                            f"{p['mean_e2el_ms']:.3f}",
+                            f"{p['request_throughput']:.6f}",
+                            f"{p['qps_per_gpu']:.6f}",
+                        ]
+                    )
+        rows.append(row)
+    rc = summary(output, rows, args, [])
     md_text = (output / "summary.md").read_text()
     print(md_text, flush=True)
     step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
