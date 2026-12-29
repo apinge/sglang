@@ -24,7 +24,33 @@ EVALUATION = ROOT / "evaluation"
 CLIENT_SHA = "e41e8cf0a07b9e2759806ce9f6a060ef50abe656"
 PRESSURE_BENCHMARK = "benchmark_example-20261013-363695ea/concurrency"
 CUSTOMER_VAL_LABEL = "run-customer-validation"
-CUSTOMER_VAL_CASES = {"Qwen3.8-Flash-TP2-MTP-CustomerVal"}
+CUSTOMER_VAL_SPECS = {
+    "Qwen3.8-Flash-TP2-MTP-CustomerVal": {
+        "model": "Qwen3.8-Flash-Next-PTPC-FP8-PLE-BF16",
+        "tp": 2,
+        "mtp": True,
+        "launch_script": "launch_qwen38_flash_next_fp8_mi308x_pure_tp_4_or_8_or_2.sh",
+        "client_script": "benchmark_example-20261013-363695ea/run_benchmark_example_perf_qwen38.sh",
+        "workload": "12k in / 350 out, 0.55 prefix cache",
+    },
+    "Qwen4-35B-TP2-MTP-CustomerVal": {
+        "model": "Qwen4-35B-A3B-PTPC-FP8-PLE-BF16",
+        "tp": 2,
+        "mtp": True,
+        "launch_script": "launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh",
+        "client_script": "benchmark_example-20261013-363695ea/run_benchmark_example_perf_qwen4.sh",
+        "workload": "12k in / 100 out, 0.42 prefix cache",
+    },
+    "Qwen4-35B-TP2-Base-CustomerVal": {
+        "model": "Qwen4-35B-A3B-PTPC-FP8-PLE-BF16",
+        "tp": 2,
+        "mtp": False,
+        "launch_script": "launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh",
+        "client_script": "benchmark_example-20261013-363695ea/run_benchmark_example_perf_qwen4.sh",
+        "workload": "12k in / 100 out, 0.42 prefix cache",
+    },
+}
+CUSTOMER_VAL_CASES = set(CUSTOMER_VAL_SPECS)
 DEFAULT_CUSTOMER_VAL_CONCURRENCIES = (14,)
 GSM8K_MAX_RELATIVE_DROP = 0.03
 # R-Fork transfer groups listen on the seed; keep them outside the default
@@ -53,6 +79,22 @@ CASES = [
         "mtp",
         "launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh",
         0.970,
+    ),
+    (
+        "Qwen4-35B-TP2-Base-CustomerVal",
+        "Qwen4-35B-A3B-PTPC-FP8-PLE-BF16",
+        2,
+        "customer_val",
+        "launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh",
+        0.0,
+    ),
+    (
+        "Qwen4-35B-TP2-MTP-CustomerVal",
+        "Qwen4-35B-A3B-PTPC-FP8-PLE-BF16",
+        2,
+        "customer_val",
+        "launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh",
+        0.0,
     ),
     (
         "Qwen3.8-Flash-TP2-Base",
@@ -766,7 +808,7 @@ def run_rfork_case(case, args, directory, row):
         check_server_log(directory / "server.log")
 
 
-def validate_customer_val_result(result_path, concurrency, tp, smoke=False):
+def validate_customer_val_result(result_path, concurrency, tp, smoke=False, mtp=True):
     data = json.loads(Path(result_path).read_text())
     recorded_conc = int(data.get("max_concurrency", -1))
     completed = int(data.get("completed", 0))
@@ -799,7 +841,7 @@ def validate_customer_val_result(result_path, concurrency, tp, smoke=False):
     return {
         "concurrency": concurrency,
         "tp": tp,
-        "mtp": "on",
+        "mtp": "on" if mtp else "off",
         "completed": completed,
         "err_req_rate": err_rate,
         "mean_ttft_ms": mean_ttft,
@@ -1078,25 +1120,33 @@ def summary(output, rows, args, errors):
     if cval_case_rows:
         cval_failed = any(row["status"] != "passed" for row in cval_case_rows)
         ctext = f"## Qwen4 customer validation — {'Failed' if cval_failed else 'Passed'}\n\n"
+        workloads = sorted(
+            {
+                CUSTOMER_VAL_SPECS[r["case"]]["workload"]
+                for r in cval_case_rows
+                if r["case"] in CUSTOMER_VAL_SPECS
+            }
+        )
+        wl_str = "; ".join(workloads) if workloads else "Radix Cache on"
         ctext += (
             f"Cases passed: **{sum(row['status'] == 'passed' for row in cval_case_rows)}/{len(cval_case_rows)}**. "
-            "Workload: 12k input / 350 output tokens, 0.55 prefix cache (Radix Cache on). "
+            f"Workload: {wl_str} (Radix Cache on). "
             "Performance thresholds are advisory.\n\n"
         )
-        ctext += "| Case | Status | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Mean E2E (ms) | QPS | QPS/GPU |\n"
-        ctext += "|---|---|---:|---:|---:|---:|---:|---:|\n"
+        ctext += "| Case | Status | MTP | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Mean E2E (ms) | QPS | QPS/GPU |\n"
+        ctext += "|---|---|---|---:|---:|---:|---:|---:|---:|\n"
         for row in cval_case_rows:
             pts = row.get("customer_validation") or []
             if pts:
                 for pt in pts:
                     ctext += (
-                        f"| {row['case']} | {row['status']} | {pt['concurrency']} | "
+                        f"| {row['case']} | {row['status']} | {pt.get('mtp', 'on')} | {pt['concurrency']} | "
                         f"{pt['mean_ttft_ms']:.3f} | {pt['mean_tpot_ms']:.3f} | "
                         f"{pt['mean_e2el_ms']:.3f} | {pt['request_throughput']:.4f} | "
                         f"{pt['qps_per_gpu']:.4f} |\n"
                     )
             else:
-                ctext += f"| {row['case']} | {row['status']} | — | — | — | — | — | — |\n"
+                ctext += f"| {row['case']} | {row['status']} | — | — | — | — | — | — | — |\n"
         sections.append(ctext.rstrip())
 
     text = "\n\n---\n\n".join(sections)
@@ -1453,10 +1503,11 @@ def install():
 def summarize_customer_val(args):
     """Validate per-concurrency JSONs from the 2-container run and emit CSV + summary."""
     case_name = args.case.strip() or "Qwen3.8-Flash-TP2-MTP-CustomerVal"
-    definition = next((c for c in CASES if c[0] == case_name), None)
-    if definition is None:
-        raise ValueError(f"Unknown case: {case_name}")
-    tp = definition[2]
+    spec = CUSTOMER_VAL_SPECS.get(case_name)
+    if spec is None:
+        raise ValueError(f"Unknown customer validation case: {case_name}")
+    tp = spec["tp"]
+    mtp = spec["mtp"]
     concurrencies = parse_concurrencies(args.customer_val_concurrencies)
     output = Path(args.output).resolve()
     case_dir = output / case_name
@@ -1471,7 +1522,9 @@ def summarize_customer_val(args):
             )
             if not jsons:
                 raise ValueError(f"Missing customer validation JSON in {point_dir}")
-            pt = validate_customer_val_result(jsons[-1], conc, tp, smoke=args.smoke)
+            pt = validate_customer_val_result(
+                jsons[-1], conc, tp, smoke=args.smoke, mtp=mtp
+            )
             points.append(pt)
         except Exception as exc:
             row["status"] = "failed"
