@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 import sglang.srt.managers.schedule_policy as schedule_policy
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
@@ -815,6 +816,87 @@ class TestPrefillAdder(CustomTestCase):
                 )
                 self.assertIs(adder.new_chunked_req, req)
                 self.assertEqual(req.extend_range.end, expected_end)
+
+    def create_cold_prefill_adder(self, *, interval=128, chunk_tokens=1024):
+        for override in (
+            get_context().override_server_args(
+                mamba_radix_cache_strategy="extra_buffer", _mamba_cache_chunk_size=64
+            ),
+            envs.SGLANG_MAMBA_COLD_PREFILL_INTERVAL.override(interval),
+        ):
+            override.__enter__()
+            self.addCleanup(override.__exit__, None, None, None)
+        self.mock_tree_cache.supports_mamba.return_value = True
+        self.mock_tree_cache.is_tree_cache.return_value = True
+        self.mock_tree_cache.page_size = 64
+        self.mock_token_allocator.available_size.return_value = 8192
+        return lambda: self.create_adder(
+            self.create_running_batch(), page_size=64, rem_chunk_tokens=chunk_tokens
+        )
+
+    def create_cold_req(self, rid, tokens, prefix_len=0):
+        req = self.create_mock_req(rid, priority=0, max_new_tokens=8)
+        req.sampling_params.ignore_eos = False
+        req.full_untruncated_fill_ids = list(range(tokens))
+        req.prefix_indices = list(range(prefix_len))
+        req.last_node = MagicMock()
+        req.mamba_cold_interval = 0
+        req.set_extend_range = lambda start, end: setattr(
+            req, "extend_range", Range(start, end)
+        )
+        return req
+
+    def test_cold_hybrid_prompt_is_cut_at_every_interval(self):
+        new_adder = self.create_cold_prefill_adder()
+        for prefix_len, expected in (
+            (0, [128, 256, 384, 600]),
+            (64, [128, 256, 384, 600]),
+        ):
+            with self.subTest(prefix_len=prefix_len):
+                req = self.create_cold_req("cold", 600, prefix_len)
+                new_adder().add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                )
+                ends = [req.extend_range.end]
+                while ends[-1] < 600:
+                    req.prefix_indices = list(range(ends[-1]))
+                    pending = new_adder().add_chunked_req(req)
+                    ends.append(req.extend_range.end)
+                    self.assertEqual(pending is None, ends[-1] == 600)
+                self.assertEqual(ends, expected)
+
+    def test_cached_or_short_hybrid_prompt_is_not_cut(self):
+        new_adder = self.create_cold_prefill_adder()
+        for tokens, prefix_len in ((600, 128), (255, 0)):
+            with self.subTest(tokens=tokens, prefix_len=prefix_len):
+                adder = new_adder()
+                req = self.create_cold_req("whole", tokens, prefix_len)
+                adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                )
+                self.assertEqual(req.extend_range.end, tokens)
+                self.assertIsNone(adder.new_chunked_req)
+
+    def test_cold_cut_keeps_one_chunked_request_and_its_kv(self):
+        adder = self.create_cold_prefill_adder(chunk_tokens=512)()
+        first = self.create_cold_req("first", 600)
+        adder.add_one_req(first, has_chunked_req=False, truncation_align_size=None)
+        self.assertEqual(first.extend_range.end, 128)
+        # The whole prompt and its decode stay reserved, not just this chunk.
+        self.assertGreaterEqual(adder.memory_budget.total_offset, 608)
+
+        small = self.create_cold_req("small", 100)
+        adder.add_one_req(small, has_chunked_req=False, truncation_align_size=None)
+        self.assertEqual(adder.can_run_list, [first, small])
+
+        too_long = self.create_cold_req("too-long", 600)
+        self.assertEqual(
+            adder.add_one_req(
+                too_long, has_chunked_req=False, truncation_align_size=None
+            ),
+            AddReqResult.OTHER,
+        )
+        self.assertIs(adder.new_chunked_req, first)
 
     def create_sharded_adder(
         self,

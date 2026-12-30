@@ -1503,6 +1503,11 @@ class Envs:
     # mamba pool ratio accordingly. Frees one resident slot per running request,
     # raising max_running_requests. Off = original locking + ratio (escape hatch).
     SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK = EnvBool(False)
+    # Prefill a long prompt that misses the hybrid radix cache in chunks of this
+    # many tokens. Each chunk leaves a state checkpoint, so the next request that
+    # shares only a prefix can resume from it. Costs one forward and one state
+    # slot per chunk. 0 = off.
+    SGLANG_MAMBA_COLD_PREFILL_INTERVAL = EnvInt(0)
 
     # ===================================================================
     # CUDA graphs and execution buffers
