@@ -11,10 +11,12 @@ export SGLANG_PLUGINS=none
 unset SGLANG_EXTERNAL_MODEL_PACKAGE
 unset SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE
 
-export HIP_VISIBLE_DEVICES="${QWEN4_GPU_IDS:-4,5,6,7}"
+export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-${QWEN4_GPU_IDS:-4,5,6,7}}"
 export CUDA_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES}"
-export PYTHONPATH="/opt/sglang/python:/opt/aiter${PYTHONPATH:+:${PYTHONPATH}}"
 export SGLANG_USE_AITER=1
+export SGLANG_ROCM_GPU_JPEG_DECODE="${SGLANG_ROCM_GPU_JPEG_DECODE:-1}"
+export LIBVA_DRIVERS_PATH="${LIBVA_DRIVERS_PATH:-${ROCM_PATH:-/opt/rocm-7.14}/lib/rocm_sysdeps/lib}"
+export LIBVA_DRIVER_NAME="${LIBVA_DRIVER_NAME:-radeonsi}"
 export SGLANG_DISABLE_CUDNN_CHECK=1
 export AITER_MOE_PADDING_SIZE=64
 export SGLANG_ROCM_USE_AITER_LINEAR_SHUFFLE=1
@@ -58,7 +60,7 @@ command=(
   --model-path "${MODEL_PATH}"
   --tokenizer-path "${TOKENIZER_PATH:-${MODEL_PATH}}"
   --tokenizer-backend "${TOKENIZER_BACKEND:-huggingface}"
-  --served-model-name Qwen4-35B-A3B
+  --served-model-name "${SERVED_MODEL_NAME:-Qwen4-35B-A3B}"
   --host "${HOST:-127.0.0.1}" --port "${PORT:-7080}"
   --trust-remote-code --tp-size "${TP_SIZE}"
   --json-model-override-args '{"text_config":{"kv_fp4_quant":false}}'
@@ -70,10 +72,11 @@ command=(
   --no-ple-offload-embedding
   --reasoning-parser qwen3 --tool-call-parser qwen3_coder
   --context-length "${CONTEXT_LENGTH:-262144}"
-  --chunked-prefill-size "${CHUNKED_PREFILL_SIZE:-32768}"
+  --chunked-prefill-size "${CHUNKED_PREFILL_SIZE:-16384}"
   --mem-fraction-static "${MEM_FRACTION_STATIC:-0.85}"
   --max-running-requests "${MAX_RUNNING_REQUESTS:-32}"
   --cuda-graph-max-bs-decode "${CUDA_GRAPH_MAX_BS_DECODE:-32}"
+  --mm-feature-transport cuda_ipc
   --watchdog-timeout 1200
 )
 if [[ "$MTP" == 1 ]]; then

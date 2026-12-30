@@ -35,6 +35,22 @@ DATASETS = {
 # "rfork" runs a seed and an R-Fork instance in the same container: 2 x TP GPUs.
 CASES = [
     (
+        "Qwen4-35B-TP2-Base",
+        "Qwen4-35B-A3B-PTPC-FP8-PLE-BF16",
+        2,
+        "base",
+        "launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh",
+        0.970,
+    ),
+    (
+        "Qwen4-35B-TP2-MTP",
+        "Qwen4-35B-A3B-PTPC-FP8-PLE-BF16",
+        2,
+        "mtp",
+        "launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh",
+        0.970,
+    ),
+    (
         "Qwen3.8-Flash-TP2-Base",
         "Qwen3.8-Flash-Next-PTPC-FP8-PLE-BF16",
         2,
@@ -235,8 +251,8 @@ def http_json(url):
 
 
 def wait_ready(server, url, case, model_path, served_name, timeout):
-    # Qwen3.8 launch scripts run with radix cache enabled (#120), as do DFlash cases.
-    radix_enabled = case[3] == "dflash" or case[0].startswith("Qwen3.8-")
+    # Qwen3.8 and Qwen4 launch scripts run with radix cache enabled (#120), as do DFlash cases.
+    radix_enabled = case[3] == "dflash" or case[0].startswith(("Qwen3.8-", "Qwen4-"))
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if server.poll() is not None:
@@ -784,12 +800,12 @@ def run_case(case, args, directory, row):
             args.server_timeout,
         )
         write_json(directory / "server-info.json", info)
-        q38 = model.startswith("Qwen3.8")
-        output_tokens = 350 if q38 else 500
+        uses_q38_bench = model.startswith(("Qwen3.8", "Qwen4-"))
+        output_tokens = 350 if uses_q38_bench else 500
         env = client_environment(args, model_path, served_name, args.port, directory)
         if pressure:
             concurrents = [1] if args.smoke else [1, 2, 4, 8, 12, 16, 32]
-            dataset = f"tk_in:{12000 if q38 else 8000},tk_out:{output_tokens}"
+            dataset = f"tk_in:{12000 if uses_q38_bench else 8000},tk_out:{output_tokens}"
             dataset += ",conc:" + "-".join(map(str, concurrents))
             if args.smoke:
                 dataset += ",prm:2"
@@ -820,7 +836,7 @@ def run_case(case, args, directory, row):
                 phases.append(
                     (
                         "performance",
-                        f"run_qwen{'38' if q38 else '35'}_pure_text_bench.sh",
+                        f"run_qwen{'38' if uses_q38_bench else '35'}_pure_text_bench.sh",
                         3600,
                     )
                 )

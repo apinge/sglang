@@ -32,7 +32,7 @@ def accuracy_result(tmp_path, score=0.97, examples=200):
 
 @pytest.mark.parametrize(
     "case,minimum_count",
-    zip(ci.CASES, (191, 192, 191, 189, 189, 189, 193, 192)),
+    zip(ci.CASES, (189, 189, 191, 192, 191, 189, 189, 189, 193, 192)),
     ids=[case[0] for case in ci.CASES],
 )
 def test_accuracy_gate_preserves_each_baseline_and_rejects_the_next_lower_count(
@@ -685,6 +685,9 @@ def test_daily_only_cases_run_on_schedule_or_when_selected():
 @pytest.mark.parametrize(
     ("case_name", "disable_radix_cache", "expected_ok"),
     [
+        ("Qwen4-35B-TP2-Base", False, True),
+        ("Qwen4-35B-TP2-Base", True, False),
+        ("Qwen4-35B-TP2-MTP", False, True),
         ("Qwen3.8-Flash-TP2-Base", False, True),
         ("Qwen3.8-Flash-TP2-Base", True, False),
         ("Qwen3.8-Flash-TP2-MTP", False, True),
@@ -736,4 +739,72 @@ def test_wait_ready_radix_cache_expectation(
             ci.wait_ready(
                 FakeServer(), "http://127.0.0.1:7080", case, model_path, served_name, 5
             )
+
+
+@pytest.mark.parametrize(
+    "case_id,expected_mtp,speculative",
+    [
+        ("Qwen4-35B-TP2-Base", "0", False),
+        ("Qwen4-35B-TP2-MTP", "1", True),
+    ],
+)
+def test_qwen4_35b_tp2_uses_qwen38_bench_and_gsm8k(
+    tmp_path, monkeypatch, case_id, expected_mtp, speculative
+):
+    case = next(c for c in ci.CASES if c[0] == case_id)
+    model = tmp_path / case[1]
+    model.mkdir()
+    (model / "config.json").write_text("{}")
+    args = argparse.Namespace(
+        models_root=tmp_path,
+        datasets_root=None,
+        client_root=tmp_path,
+        gpus="0,1,2,3",
+        port=0,
+        server_timeout=1,
+        smoke=True,
+        accuracy_only=False,
+    )
+    monkeypatch.setattr(ci, "select_gpus", lambda env, devices, tp: devices[:tp])
+    monkeypatch.setattr(ci, "managed_process", lambda *a: contextlib.nullcontext())
+    monkeypatch.setattr(ci, "wait_ready", lambda *a: {})
+    monkeypatch.setattr(ci, "check_rocjpeg_log", lambda *a: None)
+    phases = []
+
+    def run_phase(script, directory, env, server, timeout):
+        phases.append(script)
+        if script == "run_qwen38_pure_text_bench.sh":
+            result = dict(
+                completed=2,
+                errors=["", ""],
+                output_lens=[350, 350],
+                mean_ttft_ms=100,
+                mean_tpot_ms=2,
+                output_throughput=100,
+                request_throughput=1,
+            )
+            if speculative:
+                result["accept_length"] = 3.5
+            (directory / "performance.jsonl").write_text(json.dumps(result) + "\n")
+        elif script == "run_gsm8k.sh":
+            accuracy_result(directory, score=1, examples=2)
+        elif script == "run_multimodal_test.sh":
+            ci.write_json(
+                env["MM_OUTPUT_FILE"], multimodal_response(env["BENCH_SERVED_MODEL"])
+            )
+
+    monkeypatch.setattr(ci, "run_phase", run_phase)
+    row = {"errors": []}
+    ci.run_case(case, args, tmp_path, row)
+    assert row["errors"] == []
+    assert phases == [
+        "run_qwen38_pure_text_bench.sh",
+        "run_gsm8k.sh",
+        "run_multimodal_test.sh",
+    ]
+    launch = json.loads((tmp_path / "launch.json").read_text())
+    assert launch["script"] == "launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh"
+    assert launch["env"]["TP_SIZE"] == "2"
+    assert launch["env"]["MTP"] == expected_mtp
+
 
