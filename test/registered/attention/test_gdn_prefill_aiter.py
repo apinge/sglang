@@ -92,7 +92,10 @@ class TestAiterGDNPrefill(unittest.TestCase):
                 output, final, snapshots = kernel.extend(**args, ssm_states=state)
                 self.assertEqual(fly.call_count, int(kernel is self.aiter_kernel))
             self.assertIsNone(final)
-            self.assertEqual(snapshots.dtype, torch.bfloat16)
+            self.assertEqual(
+                snapshots.dtype,
+                torch.float32 if kernel is self.aiter_kernel else torch.bfloat16,
+            )
             results.append((output, state, snapshots))
         for actual, expected in zip(results[1], results[0]):
             torch.testing.assert_close(
