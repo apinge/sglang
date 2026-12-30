@@ -187,7 +187,9 @@ def _run_aiter_gdn_prefill(
         inplace_final_state=True,
         cu_seqlens=query_start_loc,
         state_dtype=ssm_states.dtype,
-        snapshot_dtype=torch.float32,
+        # Match prefill snapshots to the incoming SSM state dtype: FP32 pools
+        # retain FP32 checkpoints, while BF16 pools keep BF16 snapshots.
+        snapshot_dtype=ssm_states.dtype,
         # Match Triton's round-to-nearest conversion, including the recurrent
         # matmul operands. AITER defaults to truncation for HIP compatibility.
         bf16_convert_trunc=False,
@@ -208,7 +210,7 @@ def _run_aiter_gdn_prefill(
         use_exp2=True,
         prefill_metadata=prefill_metadata,
     )
-    # The live pool was updated in place; radix tracking consumes the FP32
+    # The live pool was updated in place; radix tracking consumes the
     # state before each chunk, in flattened request/chunk order.
     return o, None, h
 

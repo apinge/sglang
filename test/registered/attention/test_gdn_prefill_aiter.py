@@ -94,7 +94,7 @@ class TestAiterGDNPrefill(unittest.TestCase):
             self.assertIsNone(final)
             self.assertEqual(
                 snapshots.dtype,
-                torch.float32 if kernel is self.aiter_kernel else torch.bfloat16,
+                pool.dtype if kernel is self.aiter_kernel else torch.bfloat16,
             )
             results.append((output, state, snapshots))
         for actual, expected in zip(results[1], results[0]):
