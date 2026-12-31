@@ -46,8 +46,8 @@ gates still apply; the launchers' manual defaults do not control CI coverage.
 
 For TP4 set `TP_SIZE=4` and expose four GPUs. `PORT`, `MAX_RUNNING_REQUESTS`,
 `CUDA_GRAPH_MAX_BS_DECODE` and `LINEAR_REPLAYSSM_CACHE_LEN` remain adjustable.
-Ring length must be a power of two, at least 8 for this four-token verify
-window. The default is 16, not a measured optimum for every workload.
+Ring length must be a power of two and at least 16 for compact ReplaySSM.
+The default is 16, not a measured optimum for every workload.
 `LINEAR_ATTN_PREFILL_BACKEND=aiter` can independently select AITER prefill.
 Extra CLI arguments are appended last and may override launcher defaults.
 

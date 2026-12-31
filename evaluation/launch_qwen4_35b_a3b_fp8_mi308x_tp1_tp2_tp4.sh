@@ -13,7 +13,7 @@ export SGLANG_PLUGINS=none
 unset SGLANG_EXTERNAL_MODEL_PACKAGE
 unset SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE
 
-export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-${CUDA_VISIBLE_DEVICES:-${QWEN4_GPU_IDS:-4,5,6,7}}}"
+export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-${QWEN4_GPU_IDS:-4,5,6,7}}"
 export CUDA_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES}"
 export SGLANG_USE_AITER=1
 export SGLANG_ROCM_GPU_JPEG_DECODE="${SGLANG_ROCM_GPU_JPEG_DECODE:-1}"
@@ -67,10 +67,10 @@ REPLAYSSM_SPEC=0
 if [[ "$MTP" == 1 && "$ENABLE_LINEAR_REPLAYSSM" == 1 ]]; then
   REPLAYSSM_SPEC=1
   [[ "$LINEAR_REPLAYSSM_CACHE_LEN" =~ ^[1-9][0-9]*$ ]] || {
-    echo 'LINEAR_REPLAYSSM_CACHE_LEN must be an integer power of two >= 8' >&2; exit 2;
+    echo 'LINEAR_REPLAYSSM_CACHE_LEN must be an integer power of two >= 16' >&2; exit 2;
   }
-  if (( LINEAR_REPLAYSSM_CACHE_LEN < 8 || (LINEAR_REPLAYSSM_CACHE_LEN & (LINEAR_REPLAYSSM_CACHE_LEN - 1)) != 0 )); then
-    echo 'LINEAR_REPLAYSSM_CACHE_LEN must be a power of two >= 8 for four-token MTP' >&2
+  if (( LINEAR_REPLAYSSM_CACHE_LEN < 16 || (LINEAR_REPLAYSSM_CACHE_LEN & (LINEAR_REPLAYSSM_CACHE_LEN - 1)) != 0 )); then
+    echo 'LINEAR_REPLAYSSM_CACHE_LEN must be a power of two >= 16 for compact ReplaySSM' >&2
     exit 2
   fi
 fi
