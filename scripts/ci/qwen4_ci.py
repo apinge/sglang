@@ -117,6 +117,9 @@ CASES = [
 ]
 
 
+# Exercise spec ReplaySSM in MTP CI while manual launchers default it off.
+REPLAYSSM_CASES = {"Qwen4-35B-TP2-MTP", "Qwen3.8-Flash-TP2-MTP"}
+
 # Off the daily schedule, CI runs these only when selected explicitly: they take
 # four GPUs and check startup paths rather than serving accuracy or speed.
 DAILY_ONLY_CASES = {"Qwen3.8-Flash-TP2-RFork"}
@@ -253,6 +256,7 @@ def http_json(url):
 def wait_ready(server, url, case, model_path, served_name, timeout):
     # Qwen3.8 and Qwen4 launch scripts run with radix cache enabled (#120), as do DFlash cases.
     radix_enabled = case[3] == "dflash" or case[0].startswith(("Qwen3.8-", "Qwen4-"))
+    replayssm = case[0] in REPLAYSSM_CASES
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if server.poll() is not None:
@@ -275,10 +279,19 @@ def wait_ready(server, url, case, model_path, served_name, timeout):
                 case[3]
             ]
             or bool(args.get("disable_radix_cache")) != (not radix_enabled)
+            or bool(args.get("enable_linear_replayssm_spec")) != replayssm
+            or (
+                replayssm
+                and (
+                    args.get("linear_attn_decode_backend") != "triton"
+                    or args.get("linear_attn_verify_backend") != "triton"
+                )
+            )
             or args.get("mm_feature_transport") != "cuda_ipc"
         ):
             raise ValueError(
-                "Endpoint does not match the requested model, TP, mode, or CUDA IPC transport"
+                "Endpoint does not match the requested model, TP, mode, cache, "
+                "linear backend, or CUDA IPC transport"
             )
         return info
     raise TimeoutError(f"Server was not ready after {timeout}s; see server.log")
@@ -623,6 +636,7 @@ def run_rfork_case(case, args, directory, row):
         GPU_ARCHS="gfx942",
         TP_SIZE=str(tp),
         MTP="0",
+        ENABLE_LINEAR_REPLAYSSM="0",
         PLE_OFFLOAD_EMBEDDING="0",
         LOG_FILE=os.devnull,  # managed_process captures the complete server log.
     )
@@ -765,6 +779,8 @@ def run_case(case, args, directory, row):
         GPU_ARCHS="gfx942",
         TP_SIZE=str(tp),
         MTP="1" if mode == "mtp" else "0",
+        ENABLE_LINEAR_REPLAYSSM="1" if name in REPLAYSSM_CASES else "0",
+        LINEAR_REPLAYSSM_CACHE_LEN="16",
         PLE_OFFLOAD_EMBEDDING="0",
         LOG_FILE=os.devnull,  # managed_process captures the complete server log.
         SGLANG_ROCM_GPU_JPEG_DECODE="1",
@@ -805,7 +821,9 @@ def run_case(case, args, directory, row):
         env = client_environment(args, model_path, served_name, args.port, directory)
         if pressure:
             concurrents = [1] if args.smoke else [1, 2, 4, 8, 12, 16, 32]
-            dataset = f"tk_in:{12000 if uses_q38_bench else 8000},tk_out:{output_tokens}"
+            dataset = (
+                f"tk_in:{12000 if uses_q38_bench else 8000},tk_out:{output_tokens}"
+            )
             dataset += ",conc:" + "-".join(map(str, concurrents))
             if args.smoke:
                 dataset += ",prm:2"

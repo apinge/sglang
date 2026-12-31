@@ -697,7 +697,7 @@ def test_daily_only_cases_run_on_schedule_or_when_selected():
         ("Qwen3.5-35B-TP1-DFlash", False, True),
     ],
 )
-def test_wait_ready_radix_cache_expectation(
+def test_wait_ready_radix_and_replayssm_expectation(
     monkeypatch, tmp_path, case_name, disable_radix_cache, expected_ok
 ):
     case = next(c for c in ci.CASES if c[0] == case_name)
@@ -715,18 +715,22 @@ def test_wait_ready_radix_cache_expectation(
 
     monkeypatch.setattr(ci, "urlopen", lambda *a, **kw: contextlib.nullcontext())
 
+    replay = case_name in ("Qwen4-35B-TP2-MTP", "Qwen3.8-Flash-TP2-MTP")
+    server_args = {
+        "model_path": str(model_path),
+        "tp_size": case[2],
+        "speculative_algorithm": spec_algo,
+        "disable_radix_cache": disable_radix_cache,
+        "mm_feature_transport": "cuda_ipc",
+        "enable_linear_replayssm_spec": replay,
+        "linear_attn_decode_backend": "triton" if replay else "aiter",
+        "linear_attn_verify_backend": "triton" if replay else "aiter",
+    }
+
     def fake_http_json(url):
         if url.endswith("/v1/models"):
             return {"data": [{"id": served_name}]}
-        return {
-            "server_args": {
-                "model_path": str(model_path),
-                "tp_size": case[2],
-                "speculative_algorithm": spec_algo,
-                "disable_radix_cache": disable_radix_cache,
-                "mm_feature_transport": "cuda_ipc",
-            }
-        }
+        return {"server_args": server_args}
 
     monkeypatch.setattr(ci, "http_json", fake_http_json)
     if expected_ok:
@@ -734,6 +738,26 @@ def test_wait_ready_radix_cache_expectation(
             FakeServer(), "http://127.0.0.1:7080", case, model_path, served_name, 5
         )
         assert info["server_args"]["disable_radix_cache"] is disable_radix_cache
+        # A healthy endpoint with the right model must still fail if the
+        # requested replay path was ignored or an incompatible backend won.
+        fields = ["enable_linear_replayssm_spec"]
+        if replay:
+            fields += ["linear_attn_decode_backend", "linear_attn_verify_backend"]
+        for field in fields:
+            expected = server_args[field]
+            server_args[field] = (
+                not replay if field == "enable_linear_replayssm_spec" else "aiter"
+            )
+            with pytest.raises(ValueError, match="Endpoint does not match"):
+                ci.wait_ready(
+                    FakeServer(),
+                    "http://127.0.0.1:7080",
+                    case,
+                    model_path,
+                    served_name,
+                    5,
+                )
+            server_args[field] = expected
     else:
         with pytest.raises(ValueError, match="Endpoint does not match"):
             ci.wait_ready(
@@ -746,9 +770,11 @@ def test_wait_ready_radix_cache_expectation(
     [
         ("Qwen4-35B-TP2-Base", "0", False),
         ("Qwen4-35B-TP2-MTP", "1", True),
+        ("Qwen3.8-Flash-TP2-Base", "0", False),
+        ("Qwen3.8-Flash-TP2-MTP", "1", True),
     ],
 )
-def test_qwen4_35b_tp2_uses_qwen38_bench_and_gsm8k(
+def test_qwen_tp2_uses_qwen38_bench_and_gsm8k(
     tmp_path, monkeypatch, case_id, expected_mtp, speculative
 ):
     case = next(c for c in ci.CASES if c[0] == case_id)
@@ -803,8 +829,8 @@ def test_qwen4_35b_tp2_uses_qwen38_bench_and_gsm8k(
         "run_multimodal_test.sh",
     ]
     launch = json.loads((tmp_path / "launch.json").read_text())
-    assert launch["script"] == "launch_qwen4_35b_a3b_fp8_mi308x_tp1_tp2_tp4.sh"
+    assert launch["script"] == case[4]
     assert launch["env"]["TP_SIZE"] == "2"
     assert launch["env"]["MTP"] == expected_mtp
-
-
+    assert launch["env"]["ENABLE_LINEAR_REPLAYSSM"] == expected_mtp
+    assert launch["env"]["LINEAR_REPLAYSSM_CACHE_LEN"] == "16"
