@@ -9,6 +9,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_schedule,
+    mamba_checkpoint_grid,
 )
 from sglang.srt.utils import get_bool_env_var, is_gfx95_supported, is_hip
 
@@ -30,6 +31,7 @@ logger = logging.getLogger(__name__)
 # ==============================================================================
 """Request scheduler policy"""
 
+import math
 import os
 import random
 from collections import Counter
@@ -648,6 +650,7 @@ class PrefillAdder:
         self.rem_chunk_tokens = rem_chunk_tokens
         self.chunked_req_limit: Optional[int] = None
         self.dllm_config = dllm_config
+        self.mamba_cold_interval = self._resolve_mamba_cold_interval()
         self.exact_chunk_fill = _use_exact_chunk_fill() and dllm_config is None
 
         if self.dllm_config is not None:
@@ -1111,6 +1114,28 @@ class PrefillAdder:
             else AddReqResult.CONTINUE
         )
 
+    def _resolve_mamba_cold_interval(self) -> int:
+        interval = envs.SGLANG_MAMBA_COLD_PREFILL_INTERVAL.get()
+        if (
+            interval <= 0
+            or self.dllm_config is not None
+            or self.tree_cache.disable
+            or not self.tree_cache.supports_mamba()
+            or not get_exec().mamba.enable_mamba_extra_buffer
+        ):
+            return 0
+        grid = mamba_checkpoint_grid(self.tree_cache.page_size)
+        return -(-interval // grid) * grid
+
+    @staticmethod
+    def _cold_cut(prefix_len: int, extend_len: int, interval: int) -> Optional[int]:
+        """Chunk length up to the next multiple of `interval`, or None when what
+        would be left is shorter than one interval."""
+        if not interval:
+            return None
+        cut = interval - prefix_len % interval
+        return cut if extend_len - cut >= interval else None
+
     def add_chunked_req(self, req: Req):
         if self.dllm_config is not None:
             _rem_tokens = self._get_dllm_remain_tokens(req)
@@ -1147,6 +1172,15 @@ class PrefillAdder:
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - len(
             req.prefix_indices
         )
+        cold_cut = None
+        if self.mamba_cold_interval:
+            cold_cut = self._cold_cut(
+                len(req.prefix_indices), cand_extend_input_len, req.mamba_cold_interval
+            )
+            if cold_cut is not None and cold_cut < _rem_tokens:
+                _rem_tokens = cold_cut
+            else:
+                cold_cut = None
         _rem_tokens = self.memory_budget.fit_chunk(
             extend_input_len=cand_extend_input_len,
             max_new_tokens=self._swa_new_tokens(req),
@@ -1164,14 +1198,19 @@ class PrefillAdder:
             raise RuntimeError("chunked request exceeds the sharded assembly scratch")
         req.set_extend_range(len(req.prefix_indices), len(req.prefix_indices) + new_len)
         self.can_run_list.append(req)
+        max_new_tokens = min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+        if truncated:
+            # A cold cut leaves chunk budget for other requests, so hold the KV
+            # that the rest of this prompt still needs.
+            max_new_tokens = (
+                max_new_tokens + cand_extend_input_len - new_len
+                if cold_cut is not None
+                else 0
+            )
         self._update_prefill_budget(
             0,
             req.extend_range.length,
-            (
-                min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
-                if not truncated
-                else 0
-            ),
+            max_new_tokens,
             req.retracted_stain,
             mamba_gap_reserve=self._mamba_gap_budget_for_req(req),
             is_chunked_continuation=True,
@@ -1495,6 +1534,26 @@ class PrefillAdder:
         if not can_admit:
             return AddReqResult.NO_TOKEN
 
+        cold_cut = None
+        if self.mamba_cold_interval:
+            req.mamba_cold_interval = 0
+            if (
+                prefix_len < self.mamba_cold_interval
+                and not has_chunked_req
+                and self.new_chunked_req is None
+            ):
+                interval = math.lcm(
+                    self.mamba_cold_interval, truncation_align_size or 1
+                )
+                req.mamba_cold_interval = interval
+                cold_cut = self._cold_cut(prefix_len, extend_len, interval)
+                if cold_cut is not None and (
+                    chunk_tokens_limit is None or cold_cut < chunk_tokens_limit
+                ):
+                    chunk_tokens_limit = cold_cut
+                else:
+                    cold_cut = None
+
         # Without chunking, allow the first request even above the input cap.
         if (
             self.rem_chunk_tokens is None
@@ -1518,8 +1577,12 @@ class PrefillAdder:
             if (
                 has_chunked_req
                 and get_schedule().schedule_policy == "shortest-prefill-first"
+            ) or (
+                self.mamba_cold_interval
+                and (has_chunked_req or self.new_chunked_req is not None)
             ):
-                # Only one unfinished chunked request can be tracked.
+                # Only one unfinished chunked request can be tracked, and a cold
+                # cut leaves chunk budget to spare.
                 return AddReqResult.OTHER
             if self.exact_chunk_fill:
                 # Take the remainder verbatim so the batch hits exactly
@@ -1543,7 +1606,9 @@ class PrefillAdder:
             if extend_len <= 0:
                 return AddReqResult.OTHER
             is_chunked = True
-            max_new_tokens = 0
+            rest = len(req.full_untruncated_fill_ids) - prefix_len - extend_len
+            # See add_chunked_req: hold the KV for the rest after a cold cut.
+            max_new_tokens = max_new_tokens + rest if cold_cut is not None else 0
             tile_tokens = extend_len
 
         if (verdict := self._check_prefill_tile_budget(tile_tokens)) is not None:
